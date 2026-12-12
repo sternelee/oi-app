@@ -50,14 +50,17 @@ during a turn), `GET /session/{id}/swarms` lists this session's swarms with
 their state and, once settled, their report, `GET /swarms` lists every
 swarm in the daemon with its `parent_session_id`, and
 `POST /session/{id}/swarm/stop {"id": "s_…"}` (or `{"all": true}`) cancels
-them. The native app uses these routes: `/swarm <task>` works in its composer
-while a turn runs, several swarm cards run side by side, and each card shows
-its report when it lands. Each swarm is also listed under its parent
+them.
+
+The native app drives the same `subagent.requestSwarm` / `stopSwarms` calls
+in its own process instead of using those routes: `/swarm <task>` works in its
+composer while a turn runs, several swarm cards run side by side, and each card
+shows its report when it lands. Each swarm is also listed under its parent
 conversation in the sidebar. Clicking a card's **Open** or the sidebar row
-switches the app to that swarm's own child session (`GET /session/{id}` works
-for sub-agent sessions too, and its `running` flag follows the worker), so its
-live messages and tools can be read while it works and its full history after;
-the view is read-only and **Back** (`⌘[`) returns to the parent.
+switches the app to that swarm's own child session (loaded from the same
+store, and its `running` flag follows the worker), so its live messages and
+tools can be read while it works and its full history after; the view is
+read-only and **Back** (`⌘[`) returns to the parent.
 
 ## Commands
 

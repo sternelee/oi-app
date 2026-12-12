@@ -117,7 +117,7 @@ test "thinking is collapsed with its latest line and opens" {
         else => {},
     };
     try std.testing.expect(open);
-    try std.testing.expect(t.containsText("First check the HTTP API"));
+    try std.testing.expect(t.containsText("First check how the kernel is embedded"));
 }
 
 test "scrolling the conversation reuses the last scene" {
@@ -253,7 +253,7 @@ test "swarm cards show every concurrent session and its reply" {
     defer t.deinit();
     t.settle(0.2);
     try std.testing.expect(t.containsText("Review the conflict resolver in src/subagent.zig"));
-    try std.testing.expect(t.containsText("Add an HTTP route for swarm sessions"));
+    try std.testing.expect(t.containsText("Add a swarm session view to the native app"));
     try std.testing.expect(t.containsText("The resolver runs one per file"));
     try std.testing.expect(t.containsText("Stop all"));
 }
@@ -319,7 +319,7 @@ test "swarm starts go out at once, without a prompt queue" {
     a.current.id = "s1";
     a.current.loaded = true;
     a.current.running = true;
-    var client = try client_mod.Client.create(std.testing.allocator, undefined, "http://127.0.0.1:1", "");
+    var client = try client_mod.Client.createTest(std.testing.allocator);
     defer client.deinit();
     a.client = client;
 
@@ -375,7 +375,7 @@ test "a failed startup health check does not raise a toast" {
 test "the error toast shows its message" {
     const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
     defer a.deinit();
-    a.setError("Cannot reach oi serve. Is it running?");
+    a.setError("Cannot reach the agent.");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
     defer t.deinit();
@@ -383,14 +383,14 @@ test "the error toast shows its message" {
     var found = false;
     for (t.ctx.nodes.items) |n| switch (n.content) {
         .text => |tx| {
-            if (std.mem.indexOf(u8, tx.str, "Cannot reach oi serve") != null and n.rect.w > 100) found = true;
+            if (std.mem.indexOf(u8, tx.str, "Cannot reach the agent") != null and n.rect.w > 100) found = true;
         },
         else => {},
     };
     try std.testing.expect(found);
 }
 
-test "a running turn shows Stop, not a send arrow" {
+test "a running turn shows Stop only in the composer, not a send arrow" {
     const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
     defer a.deinit();
     a.current.running = true;
@@ -399,16 +399,21 @@ test "a running turn shows Stop, not a send arrow" {
     defer t.deinit();
     t.frame();
     var arrows: usize = 0;
-    var stops: usize = 0;
+    var header_stops: usize = 0;
     for (t.ctx.nodes.items) |n| switch (n.content) {
         .icon => |ic| {
             if (std.mem.eql(u8, ic.name, "arrow.up")) arrows += 1;
-            if (std.mem.eql(u8, ic.name, "stop.fill")) stops += 1;
+            if (std.mem.eql(u8, ic.name, "stop.fill") and n.rect.y < 60) header_stops += 1;
         },
         else => {},
     };
+    var composer_stops: usize = 0;
+    for (t.ctx.a11y_items.items) |item| {
+        if (item.role == .button and std.mem.eql(u8, item.label, "Stop")) composer_stops += 1;
+    }
     try std.testing.expectEqual(@as(usize, 0), arrows);
-    try std.testing.expect(stops >= 1);
+    try std.testing.expectEqual(@as(usize, 0), header_stops);
+    try std.testing.expectEqual(@as(usize, 1), composer_stops);
 }
 
 test "the sidebar toggle widens the conversation" {
@@ -514,7 +519,7 @@ fn contains(haystack: []const u8, needle: []const u8) bool {
 test "a new session shows the home hero before its first prompt" {
     const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
     defer a.deinit();
-    var client = try client_mod.Client.create(std.testing.allocator, undefined, "http://127.0.0.1:1", "");
+    var client = try client_mod.Client.createTest(std.testing.allocator);
     defer client.deinit();
     a.client = client;
 
@@ -708,7 +713,7 @@ test "composer hint sits below the card, not inside it" {
 test "switching sessions drops staged attachments" {
     const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
     defer a.deinit();
-    var client = try client_mod.Client.create(std.testing.allocator, undefined, "http://127.0.0.1:1", "");
+    var client = try client_mod.Client.createTest(std.testing.allocator);
     defer client.deinit();
     a.client = client;
     a.current.id = "s1";
@@ -730,7 +735,35 @@ test "switching sessions drops staged attachments" {
 test {
     _ = @import("client.zig");
     _ = @import("jsonx.zig");
-    _ = @import("sse.zig");
     _ = @import("app.zig");
     _ = @import("markdown.zig");
+}
+
+test "provider form inputs share one width and stay inside the card" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
+    defer a.deinit();
+    a.settings_open = true;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 1400, .scale = 1 });
+    defer t.deinit();
+    t.settle(0.1);
+    var rects: [5]ui.Rect = undefined;
+    var n_found: usize = 0;
+    for (t.ctx.nodes.items) |n| switch (n.content) {
+        .none => {
+            if (n.style.border != null and n.rect.h > 25 and n.rect.h < 36 and n.rect.y > 320 and n.rect.w > 300 and ((n.rect.x > 260 and n.rect.x < 275) or (n.rect.x > 645 and n.rect.x < 655))) {
+                if (n_found < 5) {
+                    rects[n_found] = n.rect;
+                    n_found += 1;
+                }
+            }
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 5), n_found);
+    for (rects[0..5], 0..) |r, i| {
+        const expected_x: f32 = if (i % 2 == 0) rects[0].x else rects[1].x;
+        try std.testing.expectApproxEqAbs(expected_x, r.x, 0.5);
+        try std.testing.expectApproxEqAbs(rects[0].w, r.w, 0.5);
+    }
 }

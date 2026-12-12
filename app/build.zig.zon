@@ -2,7 +2,7 @@
     .name = .oi_app,
     .version = "0.1.0",
     .fingerprint = 0x7903bf394236b19a,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .nanoui = .{
             .url = "git+https://github.com/justrach/nanoui#v0.14.13",

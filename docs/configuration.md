@@ -2,9 +2,11 @@
 
 oi reads JSON config from three places. Later ones win, key by key:
 
-1. `~/.config/oi/config.json`: your defaults.
+1. `$OI_CONFIG_DIR/config.json` (the native app's own home), or `~/.config/oi/config.json` for the CLI: your defaults.
 2. `.oi/config.json` in the project: shared with the repository.
-3. `~/.config/oi/projects.json`, keyed by project path: your own per-project settings. "Always allow" answers are saved here.
+3. `$OI_CONFIG_DIR/projects.json` (or `~/.config/oi/projects.json`), keyed by project path: your own per-project settings. "Always allow" answers are saved here.
+
+`OI_CONFIG_DIR` overrides the config home directly (not a parent). The native app sets it to its own directory: `~/Library/Application Support/oi-app` on macOS, `%APPDATA%\oi-app` on Windows, or `$XDG_CONFIG_HOME/oi-app` (else `~/.config/oi-app`) on Linux. `--config-dir` or `OI_APP_CONFIG_DIR` overrides that, and Settings manages providers, MCP and plugins there. The CLI keeps using `$XDG_CONFIG_HOME/oi` unless `OI_CONFIG_DIR` is set.
 
 Flags and `OI_MODEL` override config for one run. Lists (`write_roots`, permission rules, hooks) add up across files.
 

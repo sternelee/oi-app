@@ -1,162 +1,153 @@
-//! The app's link to `oi serve`: a request worker and the live event stream.
-//! Both run off the UI thread and hand the view small messages to drain.
+//! The UI's link to the in-process oi kernel.
+//!
+//! There is no daemon and no socket: `Engine` owns the kernel on the UI
+//! thread and `Client` turns the view's requests into kernel calls. Work that
+//! the kernel hands to its job threads is pumped from a small main-thread
+//! timer, and the kernel's updates become `.event` messages for `App.drain`.
 const std = @import("std");
 const Io = std.Io;
-const http = std.http;
 const nanoui = @import("nanoui");
-const sse = @import("sse.zig");
-const jsonx = @import("jsonx.zig");
+const protocol = @import("protocol.zig");
+const local = @import("local.zig");
 const Allocator = std.mem.Allocator;
 
-pub const SessionRequest = struct {
-    id: []const u8,
-    /// The app's prompt generation when this load was asked for. A reply
-    /// that arrives after a newer prompt is stale and must not replace the
-    /// optimistic conversation.
-    epoch: u64 = 0,
-};
-
-pub const ImagePayload = struct {
-    media_type: []const u8,
-    data: []const u8,
-};
-
-pub const PromptRequest = struct {
-    sid: []const u8,
-    text: []const u8,
-    model: []const u8,
-    effort: []const u8 = "",
-    fast: bool = false,
-    images: []const ImagePayload = &.{},
-};
-
-pub const Request = union(enum) {
-    health,
-    sessions,
-    projects,
-    add_project: []const u8,
-    remove_project: []const u8,
-    models,
-    commands,
-    permissions,
-    session: SessionRequest,
-    create: []const u8,
-    prompt: PromptRequest,
-    rewind: struct { sid: []const u8, event_id: []const u8, files: bool },
-    checkpoint: []const u8,
-    swarm: struct { sid: []const u8, task: []const u8 },
-    swarms: SessionRequest,
-    swarms_all,
-    swarm_stop: struct { sid: []const u8, id: []const u8, all: bool },
-    cancel: []const u8,
-    answer: struct { id: []const u8, decision: []const u8 },
-};
-
-pub const Kind = enum {
-    health,
-    sessions,
-    projects,
-    add_project,
-    remove_project,
-    session,
-    create,
-    prompt,
-    rewind,
-    checkpoint,
-    swarm,
-    swarms,
-    swarms_all,
-    swarm_stop,
-    cancel,
-    models,
-    commands,
-    permissions,
-    answer,
-    event,
-    sse_open,
-    sse_error,
-    failure,
-};
-
-pub const Message = struct {
-    kind: Kind,
-    status: u16 = 0,
-    body: []u8 = &.{},
-    /// The SSE event name, for `.event`.
-    tag: []u8 = &.{},
-    /// For `.session`: the epoch the request was sent with.
-    epoch: u64 = 0,
-};
+pub const SessionRequest = protocol.SessionRequest;
+pub const ImagePayload = protocol.ImagePayload;
+pub const PromptRequest = protocol.PromptRequest;
+pub const Request = protocol.Request;
+pub const Kind = protocol.Kind;
+pub const Message = protocol.Message;
+pub const Diagnostic = local.Diagnostic;
+pub const findOi = local.findOi;
 
 pub const Client = struct {
     gpa: Allocator,
     io: Io,
-    base_url: []const u8,
-    token: []const u8,
     window: ?*nanoui.Window = null,
     mu: Io.Mutex = .init,
     pending: std.ArrayList(Request) = .empty,
-    messages: std.ArrayList(Message) = .empty,
     stopping: std.atomic.Value(bool) = .init(false),
+    engine: ?*local.Engine = null,
+    /// A queue-only client for the view tests: no kernel, no pump.
+    queue_only: bool = false,
+    pump_scheduled: bool = false,
 
-    pub fn create(gpa: Allocator, io: Io, base_url: []const u8, token: []const u8) !*Client {
+    /// The production client: one kernel in this process.
+    pub fn createLocal(
+        gpa: Allocator,
+        io: Io,
+        env: *const std.process.Environ.Map,
+        cwd: []const u8,
+        sandbox_helper: []const u8,
+        diag: *local.Diagnostic,
+    ) !*Client {
+        const engine = try local.Engine.create(gpa, io, env, cwd, sandbox_helper, diag);
+        errdefer engine.deinit();
         const self = try gpa.create(Client);
         errdefer gpa.destroy(self);
-        self.* = .{
-            .gpa = gpa,
-            .io = io,
-            .base_url = try gpa.dupe(u8, base_url),
-            .token = try gpa.dupe(u8, token),
-        };
+        self.* = .{ .gpa = gpa, .io = io, .engine = engine };
+        return self;
+    }
+
+    /// A client that only records requests, for view tests.
+    pub fn createTest(gpa: Allocator) !*Client {
+        const self = try gpa.create(Client);
+        self.* = .{ .gpa = gpa, .io = undefined, .queue_only = true };
         return self;
     }
 
     pub fn attach(self: *Client, window: ?*nanoui.Window) void {
+        if (self.queue_only) {
+            self.window = window;
+            return;
+        }
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         self.window = window;
     }
 
     pub fn start(self: *Client) !void {
-        const worker = try std.Thread.spawn(.{}, workerMain, .{self});
-        worker.detach();
-        const stream = try std.Thread.spawn(.{}, streamMain, .{self});
-        stream.detach();
+        if (self.engine) |e| {
+            e.start();
+            self.schedule(0);
+        }
     }
 
     pub fn stop(self: *Client) void {
         self.stopping.store(true, .release);
+        if (self.queue_only) {
+            self.window = null;
+            return;
+        }
         self.mu.lockUncancelable(self.io);
         self.window = null;
         self.mu.unlock(self.io);
     }
 
-    /// Frees queued work and the client. Call only once its worker threads
-    /// are stopped (or were never started, as in tests).
+    /// Restarts the in-process kernel after settings changed config files.
+    /// Refuses while a turn is running; the caller can retry after restoring.
+    pub fn reload(self: *Client, diag: *local.Diagnostic) !void {
+        const e = self.engine orelse return;
+        try e.reload(diag);
+        e.start();
+        self.schedule(0);
+    }
+
+    /// True only when restarting cannot drop queued requests or in-flight
+    /// work. The engine alone cannot see requests waiting in `pending`.
+    pub fn canReload(self: *Client) bool {
+        if (self.queue_only) return self.pending.items.len == 0 and !self.pump_scheduled;
+        self.mu.lockUncancelable(self.io);
+        const queued = self.pending.items.len;
+        self.mu.unlock(self.io);
+        if (queued > 0 or self.pump_scheduled) return false;
+        if (self.engine) |e| return e.canReload();
+        return true;
+    }
+
+    pub fn setSecret(self: *Client, name: []const u8, value: []const u8) bool {
+        if (self.engine) |e| return e.setSecret(name, value);
+        return false;
+    }
+
+    pub fn deleteSecret(self: *Client, name: []const u8) bool {
+        if (self.engine) |e| return e.deleteSecret(name);
+        return false;
+    }
+
+    /// Frees queued work, the kernel and this client. Call after `stop` and
+    /// after the window loop has returned.
     pub fn deinit(self: *Client) void {
+        if (self.engine) |e| e.deinit();
         for (self.pending.items) |r| self.freeRequest(r);
         self.pending.deinit(self.gpa);
-        for (self.messages.items) |m| self.freeMessage(m);
-        self.messages.deinit(self.gpa);
-        self.gpa.free(self.base_url);
-        self.gpa.free(self.token);
         self.gpa.destroy(self);
     }
 
-    /// Queues a request; its strings are copied and freed by the worker.
+    /// Queues a request; its strings are copied and freed by the client.
     pub fn send(self: *Client, req: Request) void {
         const owned = self.ownRequest(req) catch return;
+        if (self.queue_only) {
+            self.pending.append(self.gpa, owned) catch self.freeRequest(owned);
+            return;
+        }
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        self.pending.append(self.gpa, owned) catch self.freeRequest(owned);
+        self.pending.append(self.gpa, owned) catch {
+            self.mu.unlock(self.io);
+            self.freeRequest(owned);
+            return;
+        };
+        self.mu.unlock(self.io);
+        self.schedule(0);
     }
 
-    /// Swaps the arrived messages into `out` (which must be empty). The
-    /// caller frees each with `freeMessage`.
+    /// Runs queued requests and kernel completions, then hands the resulting
+    /// messages to `out` (which must be empty). The caller frees each with
+    /// `freeMessage`.
     pub fn drain(self: *Client, out: *std.ArrayList(Message)) void {
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        std.mem.swap(std.ArrayList(Message), out, &self.messages);
+        const e = self.engine orelse return;
+        self.pump();
+        e.takeMessages(out);
     }
 
     pub fn freeMessage(self: *Client, msg: Message) void {
@@ -164,9 +155,42 @@ pub const Client = struct {
         if (msg.tag.len > 0) self.gpa.free(msg.tag);
     }
 
+    /// Drains pending requests and pumps the kernel. Main thread only.
+    pub fn pump(self: *Client) void {
+        const e = self.engine orelse return;
+        if (self.stopping.load(.acquire)) return;
+        var batch: std.ArrayList(Request) = .empty;
+        self.mu.lockUncancelable(self.io);
+        std.mem.swap(std.ArrayList(Request), &batch, &self.pending);
+        self.mu.unlock(self.io);
+        for (batch.items) |req| {
+            e.handle(req);
+            self.freeRequest(req);
+        }
+        batch.deinit(self.gpa);
+        e.pump();
+        if (e.hasMessages()) {
+            if (self.window) |w| w.redrawFromAnyThread();
+        }
+        if (e.active()) self.schedule(e.nextDelay());
+    }
+
+    fn schedule(self: *Client, ms: u64) void {
+        if (self.queue_only or self.stopping.load(.acquire)) return;
+        if (self.pump_scheduled) return;
+        self.pump_scheduled = true;
+        nanoui.App.after(ms, self, pumpCb);
+    }
+
+    fn pumpCb(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *Client = @ptrCast(@alignCast(ctx.?));
+        self.pump_scheduled = false;
+        self.pump();
+    }
+
     fn ownRequest(self: *Client, req: Request) !Request {
         return switch (req) {
-            .health, .sessions, .projects, .models, .commands, .permissions => req,
+            .health, .sessions, .projects, .models, .commands, .permissions, .swarms_all => req,
             .add_project => |p| .{ .add_project = try self.gpa.dupe(u8, p) },
             .remove_project => |p| .{ .remove_project = try self.gpa.dupe(u8, p) },
             .session => |s| .{ .session = .{ .id = try self.gpa.dupe(u8, s.id), .epoch = s.epoch } },
@@ -221,7 +245,6 @@ pub const Client = struct {
                 .task = try self.gpa.dupe(u8, s.task),
             } },
             .swarms => |s| .{ .swarms = .{ .id = try self.gpa.dupe(u8, s.id), .epoch = s.epoch } },
-            .swarms_all => .swarms_all,
             .swarm_stop => |s| .{ .swarm_stop = .{
                 .sid = try self.gpa.dupe(u8, s.sid),
                 .id = try self.gpa.dupe(u8, s.id),
@@ -236,7 +259,7 @@ pub const Client = struct {
 
     fn freeRequest(self: *Client, req: Request) void {
         switch (req) {
-            .health, .sessions, .projects, .models, .commands, .permissions => {},
+            .health, .sessions, .projects, .models, .commands, .permissions, .swarms_all => {},
             .add_project => |p| self.gpa.free(p),
             .remove_project => |p| self.gpa.free(p),
             .session => |s| self.gpa.free(s.id),
@@ -263,7 +286,6 @@ pub const Client = struct {
                 self.gpa.free(s.task);
             },
             .swarms => |s| self.gpa.free(s.id),
-            .swarms_all => {},
             .swarm_stop => |s| {
                 self.gpa.free(s.sid);
                 self.gpa.free(s.id);
@@ -274,390 +296,20 @@ pub const Client = struct {
             },
         }
     }
-
-    fn push(self: *Client, msg: Message) void {
-        self.mu.lockUncancelable(self.io);
-        self.messages.append(self.gpa, msg) catch {
-            self.mu.unlock(self.io);
-            if (msg.body.len > 0) self.gpa.free(msg.body);
-            if (msg.tag.len > 0) self.gpa.free(msg.tag);
-            return;
-        };
-        const window = self.window;
-        self.mu.unlock(self.io);
-        // The window is read under the same lock as `attach`/`stop`, so a
-        // reply arriving during shutdown cannot redraw a destroyed window.
-        if (window) |w| w.redrawFromAnyThread();
-    }
-
-    fn pushText(self: *Client, kind: Kind, status: u16, body: []const u8) void {
-        self.pushTextAt(kind, status, body, 0);
-    }
-
-    fn pushTextAt(self: *Client, kind: Kind, status: u16, body: []const u8, epoch: u64) void {
-        self.push(.{
-            .kind = kind,
-            .status = status,
-            .body = self.gpa.dupe(u8, body) catch "",
-            .epoch = epoch,
-        });
-    }
-
-    fn pushError(self: *Client, message: []const u8) void {
-        self.pushText(.failure, 0, message);
-    }
 };
-
-fn authValue(a: Allocator, token: []const u8) []const u8 {
-    if (token.len == 0) return "";
-    return std.fmt.allocPrint(a, "Bearer {s}", .{token}) catch "";
-}
-
-const Fetched = struct {
-    status: u16 = 0,
-    body: []u8 = &.{},
-};
-
-fn fetchJson(client: *Client, method: http.Method, path: []const u8, payload: []const u8) !Fetched {
-    var arena: std.heap.ArenaAllocator = .init(client.gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const url = try std.fmt.allocPrint(a, "{s}{s}", .{ client.base_url, path });
-    const auth = authValue(a, client.token);
-    const extra: []const http.Header = &.{.{ .name = "accept", .value = "application/json" }};
-    var body: Io.Writer.Allocating = .init(a);
-    defer body.deinit();
-    var hc: http.Client = .{ .allocator = a, .io = client.io };
-    defer hc.deinit();
-    const res = hc.fetch(.{
-        .location = .{ .url = url },
-        .method = method,
-        .payload = if (method == .POST or method == .DELETE) payload else null,
-        .keep_alive = false,
-        .headers = .{
-            .authorization = if (auth.len > 0) .{ .override = auth } else .default,
-            .content_type = if (method == .POST or method == .DELETE) .{ .override = "application/json" } else .default,
-        },
-        .extra_headers = extra,
-        .response_writer = &body.writer,
-    }) catch |e| {
-        return .{ .status = 0, .body = try client.gpa.dupe(u8, @errorName(e)) };
-    };
-    return .{ .status = @backingInt(res.status), .body = try client.gpa.dupe(u8, body.written()) };
-}
-
-fn postBody(a: Allocator, value: anytype) ![]u8 {
-    return std.json.Stringify.valueAlloc(a, value, .{});
-}
-
-fn workerMain(self: *Client) void {
-    while (!self.stopping.load(.acquire)) {
-        var req: ?Request = null;
-        self.mu.lockUncancelable(self.io);
-        if (self.pending.items.len > 0) req = self.pending.orderedRemove(0);
-        self.mu.unlock(self.io);
-        if (req) |r| {
-            handle(self, r);
-            self.freeRequest(r);
-        } else {
-            Io.sleep(self.io, Io.Duration.fromMilliseconds(40), .awake) catch return;
-        }
-    }
-}
-
-fn handle(self: *Client, req: Request) void {
-    switch (req) {
-        .health => {
-            const res = fetchJson(self, .GET, "/health", "") catch |e| {
-                self.pushError(@errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.health, res.status, res.body);
-        },
-        .sessions => {
-            const res = fetchJson(self, .GET, "/session?limit=1000", "") catch |e| {
-                self.pushError(@errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.sessions, res.status, res.body);
-        },
-        .projects => {
-            const res = fetchJson(self, .GET, "/project", "") catch |e| {
-                self.pushError(@errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.projects, res.status, res.body);
-        },
-        .add_project => |path| {
-            var arena: std.heap.ArenaAllocator = .init(self.gpa);
-            defer arena.deinit();
-            const payload = postBody(arena.allocator(), .{ .path = path }) catch return;
-            const res = fetchJson(self, .POST, "/project", payload) catch |e| {
-                self.pushText(.add_project, 0, @errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.add_project, res.status, res.body);
-        },
-        .remove_project => |path| {
-            var arena: std.heap.ArenaAllocator = .init(self.gpa);
-            defer arena.deinit();
-            const payload = postBody(arena.allocator(), .{ .path = path }) catch return;
-            const res = fetchJson(self, .DELETE, "/project", payload) catch |e| {
-                self.pushText(.remove_project, 0, @errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.remove_project, res.status, res.body);
-        },
-        .models => {
-            const res = fetchJson(self, .GET, "/models", "") catch |e| {
-                self.pushError(@errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.models, res.status, res.body);
-        },
-        .commands => {
-            const res = fetchJson(self, .GET, "/commands", "") catch |e| {
-                self.pushError(@errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.commands, res.status, res.body);
-        },
-        .permissions => {
-            const res = fetchJson(self, .GET, "/permission", "") catch |e| {
-                self.pushError(@errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.permissions, res.status, res.body);
-        },
-        .session => |s| {
-            const path = std.fmt.allocPrint(self.gpa, "/session/{s}", .{s.id}) catch return;
-            defer self.gpa.free(path);
-            const res = fetchJson(self, .GET, path, "") catch |e| {
-                self.pushTextAt(.session, 0, @errorName(e), s.epoch);
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushTextAt(.session, res.status, res.body, s.epoch);
-        },
-        .create => |cwd| {
-            var arena: std.heap.ArenaAllocator = .init(self.gpa);
-            defer arena.deinit();
-            const a = arena.allocator();
-            const payload = if (cwd.len > 0)
-                postBody(a, .{ .cwd = cwd }) catch return
-            else
-                postBody(a, .{}) catch return;
-            const res = fetchJson(self, .POST, "/session", payload) catch |e| {
-                self.pushText(.create, 0, @errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.create, res.status, res.body);
-        },
-        .prompt => |p| {
-            var arena: std.heap.ArenaAllocator = .init(self.gpa);
-            defer arena.deinit();
-            const a = arena.allocator();
-            const Body = struct {
-                text: []const u8,
-                model: ?[]const u8 = null,
-                effort: ?[]const u8 = null,
-                fast: ?bool = null,
-                images: []const ImagePayload = &.{},
-            };
-            const payload = postBody(a, Body{
-                .text = p.text,
-                .model = if (p.model.len > 0) p.model else null,
-                .effort = if (p.effort.len > 0) p.effort else null,
-                .fast = if (p.fast) true else null,
-                .images = p.images,
-            }) catch return;
-            const path = std.fmt.allocPrint(a, "/session/{s}/prompt", .{p.sid}) catch return;
-            const res = fetchJson(self, .POST, path, payload) catch |e| {
-                self.pushText(.prompt, 0, @errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.prompt, res.status, res.body);
-        },
-        .rewind => |r| {
-            var arena: std.heap.ArenaAllocator = .init(self.gpa);
-            defer arena.deinit();
-            const a = arena.allocator();
-            const payload = postBody(a, .{ .event_id = r.event_id, .files = r.files }) catch return;
-            const path = std.fmt.allocPrint(a, "/session/{s}/rewind", .{r.sid}) catch return;
-            const res = fetchJson(self, .POST, path, payload) catch |e| {
-                self.pushText(.rewind, 0, @errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.rewind, res.status, res.body);
-        },
-        .checkpoint => |id| {
-            const path = std.fmt.allocPrint(self.gpa, "/session/{s}/checkpoint", .{id}) catch return;
-            defer self.gpa.free(path);
-            const res = fetchJson(self, .GET, path, "") catch |e| {
-                self.pushText(.checkpoint, 0, @errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.checkpoint, res.status, res.body);
-        },
-        .swarm => |p| {
-            var arena: std.heap.ArenaAllocator = .init(self.gpa);
-            defer arena.deinit();
-            const a = arena.allocator();
-            const Body = struct { task: []const u8 };
-            const payload = postBody(a, Body{ .task = p.task }) catch return;
-            const path = std.fmt.allocPrint(a, "/session/{s}/swarm", .{p.sid}) catch return;
-            const res = fetchJson(self, .POST, path, payload) catch |e| {
-                self.pushTextAt(.swarm, 0, @errorName(e), 0);
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.swarm, res.status, res.body);
-        },
-        .swarms => |s| {
-            const path = std.fmt.allocPrint(self.gpa, "/session/{s}/swarms", .{s.id}) catch return;
-            defer self.gpa.free(path);
-            const res = fetchJson(self, .GET, path, "") catch |e| {
-                self.pushTextAt(.swarms, 0, @errorName(e), s.epoch);
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushTextAt(.swarms, res.status, res.body, s.epoch);
-        },
-        .swarms_all => {
-            const res = fetchJson(self, .GET, "/swarms", "") catch |e| {
-                self.pushText(.swarms_all, 0, @errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.swarms_all, res.status, res.body);
-        },
-        .swarm_stop => |s| {
-            var arena: std.heap.ArenaAllocator = .init(self.gpa);
-            defer arena.deinit();
-            const a = arena.allocator();
-            const Body = struct { id: ?[]const u8 = null, all: ?bool = null };
-            const payload = postBody(a, Body{
-                .id = if (s.all or s.id.len == 0) null else s.id,
-                .all = if (s.all) true else null,
-            }) catch return;
-            const path = std.fmt.allocPrint(a, "/session/{s}/swarm/stop", .{s.sid}) catch return;
-            const res = fetchJson(self, .POST, path, payload) catch |e| {
-                self.pushText(.swarm_stop, 0, @errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.swarm_stop, res.status, res.body);
-        },
-        .cancel => |id| {
-            var arena: std.heap.ArenaAllocator = .init(self.gpa);
-            defer arena.deinit();
-            const a = arena.allocator();
-            const path = std.fmt.allocPrint(a, "/session/{s}/cancel", .{id}) catch return;
-            const res = fetchJson(self, .POST, path, "") catch |e| {
-                self.pushError(@errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.cancel, res.status, res.body);
-        },
-        .answer => |ans| {
-            var arena: std.heap.ArenaAllocator = .init(self.gpa);
-            defer arena.deinit();
-            const a = arena.allocator();
-            const payload = postBody(a, .{ .decision = ans.decision }) catch return;
-            const path = std.fmt.allocPrint(a, "/permission/{s}", .{ans.id}) catch return;
-            const res = fetchJson(self, .POST, path, payload) catch |e| {
-                self.pushError(@errorName(e));
-                return;
-            };
-            defer self.gpa.free(res.body);
-            self.pushText(.answer, res.status, res.body);
-        },
-    }
-}
-
-fn onSse(ctx: *Client, event: []const u8, data: []const u8) void {
-    ctx.push(.{
-        .kind = .event,
-        .body = ctx.gpa.dupe(u8, data) catch return,
-        .tag = ctx.gpa.dupe(u8, event) catch return,
-    });
-}
-
-fn openStream(self: *Client) !void {
-    var arena: std.heap.ArenaAllocator = .init(self.gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const uri = try std.Uri.parse(try std.fmt.allocPrint(a, "{s}/events", .{self.base_url}));
-    const auth = authValue(a, self.token);
-    var hc: http.Client = .{ .allocator = a, .io = self.io };
-    defer hc.deinit();
-    var req = try hc.request(.GET, uri, .{
-        .keep_alive = false,
-        .headers = .{ .authorization = if (auth.len > 0) .{ .override = auth } else .default },
-        .extra_headers = &.{.{ .name = "accept", .value = "text/event-stream" }},
-    });
-    defer req.deinit();
-    try req.sendBodiless();
-    var response = try req.receiveHead(&.{});
-    if (response.head.status != .ok) return error.BadStatus;
-    if (req.connection) |conn| conn.closing = true;
-    self.pushText(.sse_open, 200, "");
-    var transfer_buf: [16 * 1024]u8 = undefined;
-    var decompress: http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer_buf, &decompress, &.{});
-    var parser: sse.Parser = .init(self.gpa, .init(self, onSse));
-    defer parser.deinit();
-    while (!self.stopping.load(.acquire)) {
-        if (reader.bufferedLen() == 0) {
-            reader.fillMore() catch |e| switch (e) {
-                error.EndOfStream => {
-                    // A final event may lack its blank-line terminator.
-                    parser.finish() catch {};
-                    break;
-                },
-                else => return e,
-            };
-        }
-        try parser.feed(reader.buffered());
-        reader.tossBuffered();
-    }
-}
-
-fn streamMain(self: *Client) void {
-    while (!self.stopping.load(.acquire)) {
-        openStream(self) catch |e| {
-            self.pushText(.sse_error, 0, @errorName(e));
-            Io.sleep(self.io, Io.Duration.fromMilliseconds(900), .awake) catch return;
-            continue;
-        };
-        if (!self.stopping.load(.acquire)) {
-            self.pushText(.sse_error, 0, "stream ended");
-            Io.sleep(self.io, Io.Duration.fromMilliseconds(500), .awake) catch return;
-        }
-    }
-}
 
 test "client request ownership" {
-    var client = try Client.create(std.testing.allocator, undefined, "http://127.0.0.1:1", "");
-    defer {
-        client.gpa.free(client.base_url);
-        client.gpa.free(client.token);
-        client.gpa.destroy(client);
-    }
-    const req = try client.ownRequest(.{ .prompt = .{ .sid = "s1", .text = "hi", .model = "m" } });
-    try std.testing.expectEqualStrings("hi", req.prompt.text);
-    client.freeRequest(req);
+    const client = try Client.createTest(std.testing.allocator);
+    defer client.deinit();
+    client.send(.{ .create = "/tmp/a" });
+    try std.testing.expectEqual(@as(usize, 1), client.pending.items.len);
+    try std.testing.expectEqualStrings("/tmp/a", client.pending.items[0].create);
+}
+
+test "a pending request blocks kernel reload" {
+    const c = try Client.createTest(std.testing.allocator);
+    defer c.deinit();
+    try std.testing.expect(c.canReload());
+    c.send(.{ .create = "/tmp/a" });
+    try std.testing.expect(!c.canReload());
 }

@@ -1,8 +1,8 @@
 # oi app
 
-oi's native desktop client, built with [nanoui](https://github.com/justrach/nanoui) in Zig. It is a conversation with the same local `oi` kernel the terminal and web clients use, drawn as a native GPU window: no webview, no HTML, no JavaScript.
+oi's native desktop client, built with [nanoui](https://github.com/justrach/nanoui) in Zig. It is a conversation with the oi kernel running **in the same process**, drawn as a native GPU window: no webview, no HTML, no JavaScript, and no `oi serve` daemon.
 
-The TUI and web UI are unchanged; this is another client.
+The TUI and web UI are unchanged; this is another client of the same kernel. Sessions, tools, approvals, sub-agents and swarms all run in the app process, against the same SQLite store the other clients use.
 
 ## Build and run
 
@@ -11,34 +11,69 @@ cd app
 mise x -- zig build run
 ```
 
-Zig 0.17.1 is required. The first build fetches the pinned nanoui revision.
-
-Without a running daemon, the app reuses `oi serve` on `127.0.0.1:4096`, or starts a private one on a free loopback port. The daemon runs in the background and is stopped when the app closes. Sessions live in the same oi database as every other client.
+Zig 0.17.1 is required. The first build fetches the pinned nanoui revision; the kernel, quickjs-ng and SQLite are compiled from the repository beside the app (`../src`, `../third_party`), so run it from this checkout's `app/` directory.
 
 ```sh
-# A local sample conversation, no server and no model calls
+# A local sample conversation, no kernel and no model calls
 zig build run -- --demo
-
-# Talk to a daemon you started yourself
-oi serve --port 4096
-zig build run -- --server http://127.0.0.1:4096
-
-# A token-protected daemon
-OI_SERVE_TOKEN=... zig build run -- --server http://127.0.0.1:4096 --token ...
 
 # Pick a project directory and appearance
 zig build run -- --cwd ~/code/app --light
+
+# Point the optional OS sandbox at an `oi` binary
+zig build run -- --oi /path/to/oi
+
+# Keep GUI configuration somewhere else (portable app, tests)
+zig build run -- --config-dir ./app-config
 ```
 
-Flags: `--demo`, `--cwd DIR`, `--server URL`, `--token TOKEN`, `--oi PATH`, `--light`, `--dark`, `--version`, `--help`.
+Flags: `--demo`, `--settings`, `--cwd DIR`, `--config-dir DIR`, `--oi PATH`, `--light`, `--dark`, `--version`, `--help`.
+`--oi` (or `OI_SANDBOX_HELPER`) is only the helper that Landlock/Seatbelt
+re-executes; the agent itself is already in this process.
+
+## Configuration
+
+The app keeps its own configuration home, separate from the CLI's
+`~/.config/oi`, so Settings can manage it without changing a terminal setup.
+It sets `OI_CONFIG_DIR` before opening the kernel; `config.json`, `mcp.json`,
+`projects.json`, `plugins/`, `commands/`, `agents/` and `AGENTS.md` all live
+there.
+
+Default locations:
+
+- macOS: `~/Library/Application Support/oi-app`
+- Windows: `%APPDATA%\oi-app`
+- Linux: `$XDG_CONFIG_HOME/oi-app` (or `~/.config/oi-app`)
+
+Override with `--config-dir DIR` or `OI_APP_CONFIG_DIR`. The path is shown at
+the bottom of the Settings rail. Provider API keys go to the OS keychain (or
+the same 0600 fallback file the CLI uses), never into `config.json`.
+
+## Settings
+
+Press `⌘,` or the gear in the header. Three pages, all saved in the app's
+config directory:
+
+- **Providers**: default model; add/edit/remove provider entries; built-in
+  endpoints or custom API type, base URL and model ids; API keys stored as
+  keychain references (or an env var reference).
+- **MCP**: list, add, edit and remove stdio or streamable HTTP servers in the
+  app's `mcp.json`; credentials are `{"env": ...}` or `{"keychain": ...}`.
+- **Plugins**: add a `.js` file, enable/disable, edit `options` and allowed
+  hosts, and remove plugins.
+
+Saving writes the file and restarts the in-process kernel. It refuses while a
+turn is running; if the new configuration cannot open, the previous file is
+restored and the old kernel is reopened.
+
 
 ## What it does
 
 The UI shares its layout, palette and interactions with the web client (`web/src/`):
 
-- **Projects in the sidebar**: collapsible groups from `/project` (and any directory sessions ran in), a **New session** button, hover actions to start a session in a project or remove it, relative timestamps (`now`, `5m`, `3h`, `2d`), and amber/blue status dots for pending approvals and running turns. The footer shows the connection and version.
+- **Projects in the sidebar**: collapsible, scrollable groups from the kernel's project store (and any directory sessions ran in), a **New session** button, hover action to start a session in a project, relative timestamps (`now`, `5m`, `3h`, `2d`), and amber/blue status dots for pending approvals and running turns. The footer shows the connection and version.
 - **Home draft**: **New session** (`⌘N`) opens the centered *“What should we build in …?”* hero with a project picker. The session is created on the first prompt, so no empty conversations pile up.
-- **Live turns** over `GET /events`: user bubbles (dashed for steers, with image counts), streaming markdown with a live caret, sub-agent activity, notes, and compact turn footers (`1.2k in · 420 out · $0.0800`).
+- **Live turns** from the kernel's update sink: user bubbles (dashed for steers, with image counts), streaming markdown with a live caret, sub-agent activity, notes, and compact turn footers (`1.2k in · 420 out · $0.0800`).
 - **Rewind & export**: a user message's `…` menu offers *Edit from here…* (confirming restores workspace files and puts the prompt back in the composer) and *Copy text*; the topbar's `…` menu exports a checkpoint or reloads the session.
 - **Thinking** collapses to a quiet *Thought* row with the latest line as its preview, opening to a left-ruled muted block.
 - **Tool calls** show a name badge, summary and status; expanding reveals the input (command, content, or a red/green highlighted diff) and the result, plus a link to a sub-agent's session.
@@ -49,9 +84,19 @@ The UI shares its layout, palette and interactions with the web client (`web/src
 - **Inline approvals**: a warning callout above the composer shows the tool, summary, command or colored diff, what *Always allow* saves, and Reject / Always allow / Allow.
 - **Model picker**: a three-column popup with Favorites and providers (connected first), searchable models, reasoning effort, and Standard/Fast speed.
 - **Wide mode**: the button at the right of the header hides the sidebar (`⌘\`).
-- **Refresh** with `⌘R`, **focus composer** with `⌘K`, and **leave a swarm session** with `⌘[`. Auto-starts the local daemon, or attach with `--server`.
+- **Refresh** with `⌘R`, **focus composer** with `⌘K`, and **leave a swarm session** with `⌘[`.
 
-The app speaks only the documented `oi serve` HTTP API. It does not link the kernel, touch the database directly, or run commands itself.
+## How it runs
+
+`main.zig` opens one `Kernel` on the UI thread (`src/local.zig`) and attaches it to a `Client` (`src/client.zig`). The kernel is the same engine the CLI, HTTP daemon and C library use:
+
+- `Kernel.open` reads the app's `config.json`, the project's `.oi/config.json` and the app's projects file, then opens the SQLite store. `OI_CONFIG_DIR` points the kernel at the app's own config home.
+- `oi.plane.start` attaches plugins, skills, custom commands and the MCP supervisor.
+- A prompt calls `agent.startPrompt`; model streams and tools run as kernel jobs. A main-thread timer pumps their completions and the kernel's update sink turns them into the messages the view already rendered.
+- Approvals go straight to `Kernel.requestApproval`; the inline card answers with `Kernel.answer`. Swarms use `subagent.requestSwarm` in the same kernel.
+- Closing the app declines open approvals, cancels running turns, pumps them to completion and closes the kernel.
+
+There is no socket, no token, no daemon process and no HTTP serialization between the UI and the agent. Image attachments and checkpoints still use the same JSON shapes on the boundary.
 
 ## Tests and snapshots
 
@@ -63,7 +108,7 @@ mise x -- zig build test
 `--nanoui-script` can drive a snapshot through the UI:
 
 ```sh
-./zig-out/bin/oi-app --demo --nanoui-script='click:Ask oi to build, fix, or explain…;type:hello;key:enter;live:2' --nanoui-snapshot=/tmp/oi-app.png
+./zig-out/bin/oi-app --demo --nanoui-script='click:Ask oi to do something…;type:hello;key:enter;live:2' --nanoui-snapshot=/tmp/oi-app.png
 ```
 
 ## Package (macOS)
@@ -77,10 +122,13 @@ Set `VERSION=...` to name a release. The bundle is ad-hoc signed; distribute it 
 
 ## Layout
 
-- `src/client.zig`: request worker and SSE stream, both off the UI thread, handing messages to the view.
-- `src/server.zig`: reuse or start `oi serve`.
-- `src/app.zig`: sessions, the loaded conversation, swarm sessions, and the SSE/HTTP actions.
+- `src/main.zig`: opens the kernel client, creates the nanoui window.
+- `src/local.zig`: the in-process engine: kernel lifecycle, requests, events, approvals, swarms, projects and checkpoints.
+- `src/client.zig`: the view's interface to the engine; queues requests and pumps the kernel from the UI thread.
+- `src/protocol.zig`: request and message shapes shared by the view and the engine.
+- `src/app.zig`: sessions, the loaded conversation, swarm sessions, and the actions on them.
 - `src/view.zig`: the sidebar, conversation, swarm cards, composer, model picker, approvals, and toast.
+- `src/settings.zig`, `src/settings_state.zig`: the Providers / MCP / Plugins settings pages and their form state.
 - `src/theme.zig`: the flat light and dark palettes.
-- `src/jsonx.zig`, `src/sse.zig`: small readers for the API and event stream.
+- `src/markdown.zig`, `src/jsonx.zig`, `src/emoji.zig`: rendering and small readers.
 - `src/tests.zig`: the demo conversation, sidebar layout, picker, and welcome state through nanoui's `ui.Tester`.

@@ -1,4 +1,4 @@
-//! Small helpers over `std.json.Value`, for the HTTP API's loose JSON.
+//! Small helpers over `std.json.Value`, for the kernel's loose JSON messages.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;

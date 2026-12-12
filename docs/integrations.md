@@ -51,7 +51,7 @@ The page is a single file embedded in the binary. It is served without the token
 
 ## Native app (`app/`)
 
-The native desktop client in [`app/`](../app/README.md) is a separate Zig package built with [nanoui](https://github.com/justrach/nanoui). It draws the conversation as a native GPU window, talks to the same `oi serve` HTTP+SSE API, and starts a local daemon itself when none is running. See its [README](../app/README.md) for flags, shortcuts and packaging.
+The native desktop client in [`app/`](../app/README.md) is a separate Zig package built with [nanoui](https://github.com/justrach/nanoui). It draws the conversation as a native GPU window and links the same kernel in its own process: it opens the SQLite store, runs the agent loop, tools, approvals, sub-agents and swarms directly, and pumps kernel jobs from the UI event loop. It does not need `oi serve`, an `oi` binary, a token or a local socket. See its [README](../app/README.md) for flags, shortcuts and packaging.
 
 ## C library (`liboi`)
 

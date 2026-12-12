@@ -1,6 +1,6 @@
 # MCP
 
-Configure servers in `.oi/mcp.json` or `~/.config/oi/mcp.json`. Use `command` for a stdio server and `url` for a remote one:
+Configure servers in `.oi/mcp.json` or `~/.config/oi/mcp.json` (the native app uses its own `mcp.json` under `OI_CONFIG_DIR`, managed in Settings → MCP). Use `command` for a stdio server and `url` for a remote one:
 
 ```json
 { "servers": {

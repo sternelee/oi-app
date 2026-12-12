@@ -1,12 +1,11 @@
-//! oi's native desktop client: a conversation with the local oi daemon,
-//! drawn with nanoui.
+//! oi's native desktop client: a conversation with the oi kernel running in
+//! this same process, drawn with nanoui.
 const std = @import("std");
 const builtin = @import("builtin");
 const nanoui = @import("nanoui");
 const app_mod = @import("app.zig");
 const view = @import("view.zig");
 const client_mod = @import("client.zig");
-const server_mod = @import("server.zig");
 const theme = @import("theme.zig");
 const build_options = @import("build_options");
 const App = app_mod.App;
@@ -15,22 +14,29 @@ const usage =
     \\oi-app — oi's native client, built with nanoui
     \\
     \\usage:
-    \\  oi-app [--cwd DIR] [--server URL] [--token TOKEN] [--oi PATH]
+    \\  oi-app [--cwd DIR] [--config-dir DIR] [--oi PATH] [--light|--dark]
     \\  oi-app --demo                 show a local sample conversation
+    \\  oi-app --settings             open settings on launch
     \\  oi-app --version
     \\
-    \\With no --server, the app reuses `oi serve` on 127.0.0.1:4096 when it
-    \\is running, otherwise starts one in a free port. Set OI_SERVE_TOKEN
-    \\when that daemon needs a token.
+    \\The app links oi's kernel and runs the agent in this process. There is
+    \\no `oi serve` daemon. `--oi` points at an `oi` binary for the sandbox
+    \\helper (also OI_SANDBOX_HELPER); without one the optional OS sandbox is
+    \\unavailable.
+    \\
+    \\Configuration (providers, MCP servers and plugins) lives in the app's
+    \\own directory, not ~/.config/oi: --config-dir, else OI_APP_CONFIG_DIR,
+    \\else ~/Library/Application Support/oi-app on macOS,
+    \\%APPDATA%/oi-app on Windows, or $XDG_CONFIG_HOME/oi-app on Linux.
     \\
 ;
 
 const Options = struct {
     demo: bool = false,
+    settings: bool = false,
     cwd: []const u8 = "",
-    server: []const u8 = "",
-    token: []const u8 = "",
-    oi_bin: []const u8 = "oi",
+    config_dir: []const u8 = "",
+    oi_bin: []const u8 = "",
     light: bool = false,
     dark: bool = false,
     help: bool = false,
@@ -43,6 +49,8 @@ fn parseArgs(args: []const []const u8, opts: *Options) void {
         const a = args[i];
         if (std.mem.eql(u8, a, "--demo")) {
             opts.demo = true;
+        } else if (std.mem.eql(u8, a, "--settings")) {
+            opts.settings = true;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             opts.help = true;
         } else if (std.mem.eql(u8, a, "--version")) {
@@ -54,12 +62,9 @@ fn parseArgs(args: []const []const u8, opts: *Options) void {
         } else if (std.mem.eql(u8, a, "--cwd") and i + 1 < args.len) {
             i += 1;
             opts.cwd = args[i];
-        } else if (std.mem.eql(u8, a, "--server") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "--config-dir") and i + 1 < args.len) {
             i += 1;
-            opts.server = args[i];
-        } else if (std.mem.eql(u8, a, "--token") and i + 1 < args.len) {
-            i += 1;
-            opts.token = args[i];
+            opts.config_dir = args[i];
         } else if (std.mem.eql(u8, a, "--oi") and i + 1 < args.len) {
             i += 1;
             opts.oi_bin = args[i];
@@ -83,6 +88,30 @@ fn resolveCwd(io: std.Io, env: *const std.process.Environ.Map, a: std.mem.Alloca
         return std.fs.path.resolve(a, &.{ cwd, p });
     }
     return p;
+}
+
+/// The GUI's own config home. It is deliberately separate from the CLI's
+/// `~/.config/oi`: providers, MCP servers, plugins and GUI permissions all
+/// live here, and `OI_CONFIG_DIR` points the kernel at it. The path is shown
+/// in Settings and can be overridden with `--config-dir` or
+/// `OI_APP_CONFIG_DIR`.
+fn resolveConfigDir(io: std.Io, env: *const std.process.Environ.Map, a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    var chosen = raw;
+    if (chosen.len == 0) chosen = env.get("OI_APP_CONFIG_DIR") orelse "";
+    if (chosen.len == 0) {
+        if (comptime builtin.os.tag.isDarwin()) {
+            chosen = try std.fmt.allocPrint(a, "{s}/Library/Application Support/oi-app", .{env.get("HOME") orelse ""});
+        } else if (comptime builtin.os.tag == .windows) {
+            const appdata = env.get("APPDATA") orelse try std.fmt.allocPrint(a, "{s}/AppData/Roaming", .{env.get("USERPROFILE") orelse ""});
+            chosen = try std.fmt.allocPrint(a, "{s}/oi-app", .{appdata});
+        } else {
+            const base = if (env.get("XDG_CONFIG_HOME")) |x| (if (x.len > 0) x else try std.fmt.allocPrint(a, "{s}/.config", .{env.get("HOME") orelse ""})) else try std.fmt.allocPrint(a, "{s}/.config", .{env.get("HOME") orelse ""});
+            chosen = try std.fmt.allocPrint(a, "{s}/oi-app", .{base});
+        }
+    }
+    const dir = try resolveCwd(io, env, a, chosen);
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    return dir;
 }
 
 fn onClose(ctx: *anyopaque, _: *nanoui.Window) void {
@@ -110,53 +139,42 @@ pub fn main(init: std.process.Init) !u8 {
         w.interface.flush() catch {};
         return 0;
     }
-    if (init.environ_map.get("OI_SERVE_TOKEN")) |t| {
-        if (opts.token.len == 0) opts.token = t;
-    }
     const cwd = try resolveCwd(init.io, init.environ_map, arena, opts.cwd);
+    const config_dir = try resolveConfigDir(init.io, init.environ_map, arena, opts.config_dir);
+    try init.environ_map.put("OI_CONFIG_DIR", config_dir);
 
-    var server: ?server_mod.Handle = null;
     var client: ?*client_mod.Client = null;
     if (!opts.demo) {
-        // Attaching to --server needs no local binary. Only a fresh daemon does.
-        const oi_path: ?[]u8 = if (opts.server.len == 0)
-            server_mod.findOi(init.gpa, init.io, init.environ_map, opts.oi_bin) catch {
-                std.debug.print("oi-app: no `oi` executable found.\n", .{});
-                std.debug.print("  install oi, pass --oi /path/to/oi, or run: oi-app --server http://127.0.0.1:4096\n", .{});
-                return 1;
+        var helper: []const u8 = opts.oi_bin;
+        var helper_owned: ?[]u8 = null;
+        if (helper.len == 0) {
+            if (client_mod.findOi(init.gpa, init.io, init.environ_map)) |p| {
+                helper = p;
+                helper_owned = p;
             }
-        else
-            server_mod.findOi(init.gpa, init.io, init.environ_map, opts.oi_bin) catch null;
-        defer if (oi_path) |p| init.gpa.free(p);
-        server = server_mod.ensure(init.gpa, init.io, .{
-            .server = opts.server,
-            .token = opts.token,
-            .oi_bin = oi_path orelse opts.oi_bin,
-            .cwd = cwd,
-        }) catch |e| {
-            std.debug.print("oi-app: could not start oi serve: {s}\n", .{@errorName(e)});
-            std.debug.print("  start one yourself with `oi serve`, then run: oi-app --server http://127.0.0.1:4096\n", .{});
-            return 1;
-        };
-        const h = &server.?;
-        client = client_mod.Client.create(std.heap.c_allocator, init.io, h.url, h.token) catch |e| {
-            std.debug.print("oi-app: {s}\n", .{@errorName(e)});
-            h.deinit();
+        }
+        defer if (helper_owned) |p| init.gpa.free(p);
+        var diag: client_mod.Diagnostic = .{};
+        client = client_mod.Client.createLocal(init.gpa, init.io, init.environ_map, cwd, helper, &diag) catch |e| {
+            std.debug.print("oi-app: could not open the oi kernel: {s}\n", .{@errorName(e)});
+            const why = diag.message();
+            if (why.len > 0) std.debug.print("  {s}\n", .{why});
             return 1;
         };
     }
-    defer {
-        if (server) |*h| h.deinit();
-    }
+    defer if (client) |c| {
+        c.stop();
+        c.deinit();
+    };
 
     const app = try App.init(init.gpa, init.io, cwd, build_options.version, opts.demo);
     defer app.deinit();
+    app.setConfigDir(config_dir);
+    app.settings_open = opts.settings;
     if (opts.light) app.look = theme.of(false);
     if (opts.dark) app.look = theme.of(true);
     const nano = try nanoui.App.create(init, .{ .name = "oi" });
     defer nano.destroy();
-    // Stop the worker threads before the window and app go away.
-    defer if (client) |c| c.stop();
 
     app.attach(client, null);
     const window = try nano.newWindow(.{

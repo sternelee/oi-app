@@ -133,8 +133,10 @@ pub fn getenv(env: *const std.process.Environ.Map, name: []const u8) []const u8 
     return env.get(name) orelse "";
 }
 
+/// $OI_CONFIG_DIR when set (the GUI keeps its own config home), else
 /// $XDG_CONFIG_HOME/oi, else ~/.config/oi.
 pub fn configHome(a: Allocator, env: *const std.process.Environ.Map) Allocator.Error![]u8 {
+    if (env.get("OI_CONFIG_DIR")) |x| if (x.len > 0) return a.dupe(u8, x);
     if (env.get("XDG_CONFIG_HOME")) |x| if (x.len > 0) return join(a, &.{ x, "oi" });
     return join(a, &.{ homeDir(env), ".config", "oi" });
 }
@@ -194,6 +196,20 @@ test humanDuration {
     try t.expectEqualStrings("2m 15s", humanDuration(&buf, 135_000));
     try t.expectEqualStrings("1h", humanDuration(&buf, 3_600_000));
     try t.expectEqualStrings("1h 5m", humanDuration(&buf, 3_900_000));
+}
+
+test "configHome follows OI_CONFIG_DIR" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("HOME", "/home/u");
+    try env.put("XDG_CONFIG_HOME", "/home/u/.config");
+    try std.testing.expectEqualStrings("/home/u/.config/oi", try configHome(a, &env));
+    try env.put("OI_CONFIG_DIR", "/tmp/oi-app");
+    try std.testing.expectEqualStrings("/tmp/oi-app", try configHome(a, &env));
+    try env.put("OI_CONFIG_DIR", "");
+    try std.testing.expectEqualStrings("/home/u/.config/oi", try configHome(a, &env));
 }
 
 /// Byte-order comparison for `std.mem.sort` over strings.

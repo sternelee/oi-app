@@ -6,7 +6,7 @@ Anthropic, OpenAI, Google, DeepSeek, OpenCode Zen, OpenRouter, Ollama and LM Stu
 
 ## API keys
 
-Run `/provider` in the UI, or `oi secret set <provider>`. The key is stored in your OS keychain.
+Run `/provider` in the UI, or `oi secret set <provider>`. The key is stored in your OS keychain. In the native app, Settings → Providers stores a typed key as `{"keychain": "provider:<id>"}` and writes the reference to the app's own `config.json`; the key itself never goes into JSON.
 
 On a machine without a keychain (a container, a VM, a server with no secret service), oi stores the key in `~/.local/share/oi/secrets.json` instead, a file only your user can read, and tells you so. Sign-ins and `{"keychain": "name"}` references use the same file there. Set `OI_KEYCHAIN_FILE=<path>` to always use a file of your choice.
 

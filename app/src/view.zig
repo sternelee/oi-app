@@ -16,12 +16,17 @@ const Look = @import("theme.zig").Look;
 const theme = @import("theme.zig");
 const jsonx = @import("jsonx.zig");
 const app_mod = @import("app.zig");
+const settings_view = @import("settings.zig");
 
 const Color = ui.Color;
 
 pub fn view(a: *App, c: *ui.Context) void {
     a.drain();
     shortcuts(a, c);
+    if (a.settings_open) {
+        settings_view.view(a, c);
+        return;
+    }
     const look = a.look;
     const root = ui.div(c).row().sizeFull().itemsStretch().bg(look.paper).clip();
     defer root.end();
@@ -46,6 +51,24 @@ pub fn view(a: *App, c: *ui.Context) void {
 }
 
 fn shortcuts(a: *App, c: *ui.Context) void {
+    if (c.input.shortcut) |s| {
+        if (s.cmd and s.key == ',') {
+            settings_view.toggle(a);
+            consumeKey(c);
+            return;
+        }
+        if (a.settings_open) {
+            if (s.key == ui.Shortcut.escape) {
+                if (a.settings.api_open) {
+                    a.settings.api_open = false;
+                } else {
+                    settings_view.close(a);
+                }
+                consumeKey(c);
+            }
+            return;
+        }
+    }
     // Copies a selection in the conversation even while the composer has
     // the focus but no selected text of its own. A text field's own
     // selection is left to its normal copy handling.
@@ -224,7 +247,7 @@ fn sidebar(a: *App, c: *ui.Context) void {
     }
 
     {
-        const list = ui.div(c).column().wFull().grow().px(10).pb(10);
+        const list = ui.div(c).column().wFull().grow().px(10).pb(10).scrollY();
         c.node(list.index).style.scrollbar = .{ .overlay = look.line_strong };
         defer list.end();
         {
@@ -339,14 +362,11 @@ fn projectGroup(a: *App, c: *ui.Context, path: []const u8, name: []const u8, cou
             ui.textf(c, .{ .size = 10.5, .weight = .medium, .color = look.theme.muted, .tabular = true }, "{d}", .{count});
         }
         ui.spacer(c);
-        // Hover actions take the count's place: new session here, and more.
+        // Hover actions take the count's place: a new session here.
         if (row.hovered() or open) {
             if (iconButton(a, c, "square.and.pencil", "New session in project", false)) a.startDraft(path);
-            if (iconButton(a, c, "ellipsis", "Project actions", false)) {
-                removeProjectConfirm(a, path);
-            }
         } else {
-            _ = ui.div(c).w(56).h(1).end();
+            _ = ui.div(c).w(28).h(1).end();
         }
     }
 
@@ -378,17 +398,6 @@ fn projectGroup(a: *App, c: *ui.Context, path: []const u8, name: []const u8, cou
         ui.text(c, "Show all sessions", .{ .size = 11.5, .color = look.faint });
         if (more.clicked()) a.setProjectOpen(path, true);
     }
-}
-
-fn removeProjectConfirm(a: *App, path: []const u8) void {
-    if (a.demo) return;
-    const r = nanoui.dialog.message(.{
-        .title = "Remove project from list?",
-        .detail = path,
-        .kind = .warning,
-        .buttons = &.{ "Remove", "Cancel" },
-    });
-    if (r.button == 0) a.removeProject(path);
 }
 
 fn sessionRow(a: *App, c: *ui.Context, s: SessionInfo) void {
@@ -572,13 +581,6 @@ fn header(a: *App, c: *ui.Context) void {
                 });
             }
         }
-        if (a.current.running) {
-            const stop = ui.div(c).row().h(28).px(9).gap(5).itemsCenter().rounded(6).bg(look.danger_bg).border(look.danger_line).hover(look.danger_bg).control();
-            defer stop.end();
-            ui.icon(c, "stop.fill", .{ .size = 9, .color = look.danger });
-            ui.text(c, "Stop", .{ .size = 12, .weight = .medium, .color = look.danger });
-            if (stop.clicked()) a.stop();
-        }
         if (a.current.id.len > 0 and !a.viewingSwarm()) {
             const more = ui.div(c).size(30, 30).center().rounded(6).hover(look.hover).control();
             defer more.end();
@@ -586,6 +588,13 @@ fn header(a: *App, c: *ui.Context) void {
             ui.icon(c, "ellipsis", .{ .size = 12, .color = look.theme.muted });
             if (more.clicked()) a.session_menu = !a.session_menu;
             if (a.session_menu) sessionMenu(a, c);
+        }
+        {
+            const settings = ui.div(c).size(30, 30).center().rounded(6).hover(look.hover).control();
+            defer settings.end();
+            c.addA11y(settings.index, .button, "Settings", "", false, true);
+            ui.icon(c, "gearshape", .{ .size = 12, .color = look.theme.muted });
+            if (settings.clicked()) settings_view.open(a);
         }
         {
             const toggle = ui.div(c).size(30, 30).center().rounded(6).hover(look.hover).control();

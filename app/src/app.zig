@@ -1,5 +1,5 @@
 //! The app's state: sessions, the conversation on screen, and what the
-//! HTTP client's messages do to them. The view is in view.zig.
+//! kernel's messages do to them. The view is in view.zig.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
 const client_mod = @import("client.zig");
+const settings_state = @import("settings_state.zig");
 const jsonx = @import("jsonx.zig");
 const theme = @import("theme.zig");
 
@@ -224,8 +225,12 @@ pub const App = struct {
     window: ?*nanoui.Window = null,
     look: theme.Look,
     project_dir: []const u8,
+    /// The GUI's own config home (`OI_CONFIG_DIR`); shown in Settings.
+    config_dir: []const u8 = "",
     version: []const u8 = "",
     demo: bool = false,
+    settings_open: bool = false,
+    settings: settings_state.State = .{},
     connection: Connection = .connecting,
     creating: bool = false,
     /// On the home page's new-session draft: no session exists yet until
@@ -253,7 +258,7 @@ pub const App = struct {
     /// Swarm sessions of `current`, newest last. Kept beside `items` so a
     /// history reload cannot drop a running swarm's state.
     swarms: []SwarmInfo = &.{},
-    /// Every swarm in the daemon, for the sidebar's child rows. Kept apart
+    /// Every swarm in the kernel, for the sidebar's child rows. Kept apart
     /// from `swarms` so opening a child (which clears the current list)
     /// does not empty the sidebar.
     sidebar_swarms: []SwarmInfo = &.{},
@@ -301,7 +306,7 @@ pub const App = struct {
     model_search: ui.TextBuffer = .{},
     queued: std.ArrayList(QueuedPrompt) = .empty,
     /// The prompt whose POST is waiting for an answer. A 409 means the
-    /// server was still busy, so it goes back to the front of the queue
+    /// kernel was still busy, so it goes back to the front of the queue
     /// instead of disappearing.
     in_flight: ?QueuedPrompt = null,
     /// Bumped for every prompt the app sends. Session loads remember it so
@@ -359,6 +364,7 @@ pub const App = struct {
             .sidebar_swarm_arena = .init(gpa),
             .attach_arena = .init(gpa),
         };
+        self.settings.init(gpa);
         self.version = try self.appA().dupe(u8, version);
         if (demo) {
             self.connection = .live;
@@ -368,6 +374,7 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        self.clearQueue();
         self.composer.deinit();
         self.search.deinit();
         self.model_search.deinit();
@@ -395,6 +402,7 @@ pub const App = struct {
         self.swarm_arena.deinit();
         self.sidebar_swarm_arena.deinit();
         self.attach_arena.deinit();
+        self.settings.deinit();
         self.gpa.free(self.project_dir);
         self.gpa.destroy(self);
     }
@@ -403,6 +411,13 @@ pub const App = struct {
         self.client = client;
         self.window = window;
         if (client) |c| c.attach(window);
+    }
+
+    /// The directory resolved by `main` before the kernel opened.
+    pub fn setConfigDir(self: *App, dir: []const u8) void {
+        const copy = self.appA().dupe(u8, dir) catch return;
+        self.config_dir = copy;
+        self.settings.dir = copy;
     }
 
     fn appA(self: *App) Allocator {
@@ -438,6 +453,9 @@ pub const App = struct {
         self.permissions = &.{};
     }
     fn resetSession(self: *App) void {
+        // The chosen model can outlive the history arena (a turn_end reload
+        // replaces it). Keep its bytes in the app arena before freeing.
+        if (self.chosen_model.len > 0) self.chosen_model = self.appA().dupe(u8, self.chosen_model) catch "";
         self.session_arena.deinit();
         self.session_arena = .init(self.gpa);
         self.current = .{};
@@ -517,7 +535,7 @@ pub const App = struct {
         self.composer.focus();
     }
 
-    /// Actually asks oi serve for a session in `cwd` (used by the first
+    /// Actually asks the kernel for a session in `cwd` (used by the first
     /// prompt of a draft).
     pub fn createSessionNow(self: *App, cwd: []const u8) void {
         if (self.demo) return;
@@ -627,7 +645,7 @@ pub const App = struct {
         self.rewind_target = null;
     }
 
-    /// Re-fetches the current conversation from oi serve (the session
+    /// Re-fetches the current conversation from the kernel (the session
     /// menu's Reload, as the web client's `loadSession`).
     pub fn reloadSession(self: *App) void {
         if (self.demo or self.current.id.len == 0 or self.viewingSwarm()) {
@@ -1012,7 +1030,7 @@ pub const App = struct {
         return n;
     }
 
-    /// Any swarm in the daemon is queued or running (the sidebar's list).
+    /// Any swarm in the kernel is queued or running (the sidebar's list).
     pub fn anyActiveSwarms(self: *const App) usize {
         var n = self.activeSwarms();
         for (self.sidebar_swarms) |s| {
@@ -1139,27 +1157,27 @@ pub const App = struct {
         if (msg.status >= 200 and msg.status < 300) {
             if (std.mem.eql(u8, sent.sid, self.current.id)) self.applySwarms(msg.body);
             // Its row under the parent in the sidebar comes from the
-            // daemon-wide list.
+            // kernel-wide list.
             self.requestAllSwarms();
             return;
         }
         if (!std.mem.eql(u8, sent.sid, self.current.id)) return;
         if (self.composer.text().len == 0) self.composer.set(sent.raw);
         if (msg.status == 404) {
-            // An older `oi serve` (reused on 4096, or --oi points at one)
+            // An older kernel build
             // has no swarm routes yet.
-            self.setError("This oi serve has no swarm support; update oi, or pass --oi to a newer build.");
+            self.setError("This oi build has no swarm support; update it.");
         } else if (msg.status >= 400) {
             self.setStatusError(msg, "The swarm could not start");
         } else {
-            self.setError("The swarm could not start; is oi serve running?");
+            self.setError("The swarm could not start.");
         }
     }
 
     fn onSwarms(self: *App, msg: client_mod.Message) void {
         if (msg.epoch != self.swarm_epoch) return;
         if (msg.status != 200) {
-            // A daemon from before swarm support returns 404: cards and
+            // An older kernel build returns 404: cards and
             // sidebar rows stay empty, without a startup error.
             if (msg.status >= 400 and msg.status != 404) self.setStatusError(msg, "Could not load swarm sessions");
             return;
@@ -1177,7 +1195,7 @@ pub const App = struct {
             if (msg.status >= 400) {
                 self.setStatusError(msg, "The swarm could not be stopped");
             } else {
-                self.setError("The swarm could not be stopped; is oi serve running?");
+                self.setError("The swarm could not be stopped.");
             }
             return;
         }
@@ -1240,7 +1258,7 @@ pub const App = struct {
 
     fn onAllSwarms(self: *App, msg: client_mod.Message) void {
         if (msg.status != 200) {
-            // A daemon from before swarm support has no /swarms: the app
+            // An older kernel build has no /swarms: the app
             // still works, without sidebar rows.
             if (msg.status >= 400 and msg.status != 404) self.setStatusError(msg, "Could not load swarm sessions");
             return;
@@ -1249,7 +1267,7 @@ pub const App = struct {
         self.scheduleSwarmPoll();
     }
 
-    /// Every swarm in the daemon, for the sidebar's rows under a parent.
+    /// Every swarm in the kernel, for the sidebar's rows under a parent.
     pub fn applyAllSwarms(self: *App, body: []const u8) void {
         const parsed = std.json.parseFromSlice(Value, self.gpa, body, .{}) catch return;
         defer parsed.deinit();
@@ -1298,7 +1316,7 @@ pub const App = struct {
         if (self.current.id.len == 0 or !self.current.loaded) return;
         const next = self.queued.orderedRemove(0);
         // The model was chosen when the prompt was typed.
-        if (next.model.len > 0) self.chosen_model = self.dupSession(next.model);
+        if (next.model.len > 0) self.chosen_model = self.dupApp(next.model);
         self.sendPromptWith(next.text, next.images);
     }
 
@@ -1500,7 +1518,7 @@ pub const App = struct {
     }
 
     pub fn chooseModel(self: *App, id: []const u8) void {
-        self.chosen_model = self.dupSession(id);
+        self.chosen_model = self.dupApp(id);
         self.show_models = false;
         self.model_search.clear();
         self.composer.focus();
@@ -1696,20 +1714,20 @@ pub const App = struct {
             .cancel => self.onCancel(msg),
             .answer => if (msg.status >= 400) {
                 self.setStatusError(msg, "The approval could not be recorded");
-                // The card was removed optimistically; ask for the server's
+                // The card was removed optimistically; ask for the kernel's
                 // open approvals again so it can be answered once more.
                 c.send(.permissions);
             },
             .sse_open => self.onSseOpen(),
             .sse_error => {
-                // A reconnect is automatic. During startup the daemon may
+                // A reconnect is automatic. During startup the kernel may
                 // not be ready yet: the footer shows that, without a toast
                 // that would flash on every launch. A live stream that
                 // drops is worth telling.
                 const was_live = self.connection == .live;
                 self.connection = .offline;
                 if (was_live and self.current.id.len == 0 and !self.creating) {
-                    self.setError("Lost the connection to oi serve; reconnecting…");
+                    self.setError("The agent stopped responding.");
                 }
             },
             .event => self.onEvent(msg.tag, msg.body),
@@ -1718,7 +1736,7 @@ pub const App = struct {
 
     pub fn onHealth(self: *App, msg: client_mod.Message) void {
         if (msg.status != 200) {
-            // The daemon may still be coming up, and the SSE stream retries
+            // The kernel may still be starting, and the first event batch retries
             // on its own; the footer already says offline. A toast here
             // would flash on every launch for a transient miss.
             self.connection = .offline;
@@ -1746,6 +1764,21 @@ pub const App = struct {
             self.requestSwarms();
             self.requestSession(self.current.id);
         }
+    }
+
+    /// Asks a reopened kernel for the current lists. Used after Settings
+    /// saves a provider, MCP server or plugin and restarts it.
+    pub fn refreshFromKernel(self: *App) void {
+        if (self.client) |c| {
+            c.send(.health);
+            c.send(.sessions);
+            c.send(.projects);
+            c.send(.models);
+            c.send(.commands);
+            c.send(.permissions);
+            c.send(.swarms_all);
+        }
+        if (self.current.id.len > 0 and self.current.loaded) self.requestSession(self.current.id);
     }
 
     fn onSessions(self: *App, msg: client_mod.Message) void {
@@ -2006,7 +2039,7 @@ pub const App = struct {
         // Only adopt the history model for a session the user has not
         // picked a model in yet. A turn_end reload must not undo a model
         // chosen while the turn was running.
-        if (self.chosen_model.len == 0) self.chosen_model = self.dupSession(historyModel(v));
+        if (self.chosen_model.len == 0) self.chosen_model = self.dupApp(historyModel(v));
         self.setWindowTitle();
     }
 
@@ -2014,7 +2047,7 @@ pub const App = struct {
         const sent = self.in_flight orelse return;
         self.in_flight = null;
         if (msg.status >= 200 and msg.status < 300) return;
-        // 409: the server was still busy. 0: the request never left the
+        // 409: the kernel was still busy. 0: the request never left the
         // app. Both are safe to retry, so keep the prompt at the front of
         // the queue instead of losing it.
         if ((msg.status == 409 or msg.status == 0) and self.queued.items.len < 20) {
@@ -2061,7 +2094,7 @@ pub const App = struct {
         const target = self.rewind_target;
         self.rewind_target = null;
         if (msg.status < 200 or msg.status >= 300) {
-            if (msg.status >= 400) self.setStatusError(msg, "Could not rewind") else self.setError("Could not rewind; is oi serve running?");
+            if (msg.status >= 400) self.setStatusError(msg, "Could not rewind") else self.setError("Could not rewind.");
             return;
         }
         if (target) |t| {
@@ -2078,7 +2111,7 @@ pub const App = struct {
 
     fn onCheckpoint(self: *App, msg: client_mod.Message) void {
         if (msg.status < 200 or msg.status >= 300) {
-            if (msg.status >= 400) self.setStatusError(msg, "Could not export the checkpoint") else self.setError("Could not export the checkpoint; is oi serve running?");
+            if (msg.status >= 400) self.setStatusError(msg, "Could not export the checkpoint") else self.setError("Could not export the checkpoint.");
             return;
         }
         if (self.saveCheckpoint(msg.body)) |path| {
@@ -2104,7 +2137,7 @@ pub const App = struct {
 
     fn onCancel(self: *App, msg: client_mod.Message) void {
         if (msg.status == 409) {
-            // The server has nothing to cancel: the stream's turn_end was
+            // The kernel has nothing to cancel: the turn_end was
             // missed (or the turn finished between the button and POST).
             // Leaving the UI stuck on "working" is worse than clearing it.
             self.current.running = false;
@@ -2136,7 +2169,7 @@ pub const App = struct {
         const text = jsonx.str(v, "text");
         const agent = jsonx.str(v, "agent");
 
-        // A swarm started or ended in this daemon (also from another
+        // A swarm started or ended in this kernel (also from another
         // client): refresh the sidebar's rows under its parent.
         if ((std.mem.eql(u8, kind, "agent_start") or std.mem.eql(u8, kind, "agent_end")) and
             std.mem.eql(u8, agent, "swarm")) self.requestAllSwarms();
@@ -2229,8 +2262,8 @@ pub const App = struct {
                 .id = id,
                 .name = name,
                 .preview = preview,
-                .input_label = shown.label,
-                .input_text = shown.text,
+                .input_label = self.dupSession(shown.label),
+                .input_text = self.dupSession(shown.text),
                 .input_diff = shown.diff,
             } }) catch {};
             return;
@@ -2383,7 +2416,7 @@ pub const App = struct {
         return null;
     }
 
-    /// Removes the optimistic bubble for a prompt the server did not take.
+    /// Removes the optimistic bubble for a prompt the kernel did not take.
     /// Only the last item is considered: it is the bubble `sendPrompt`
     /// appended, so a real history message with the same text is safe.
     fn dropOptimisticUser(self: *App, text: []const u8) void {
@@ -2447,8 +2480,8 @@ pub const App = struct {
                         .id = id,
                         .name = name,
                         .preview = dup(a, jsonx.toolPreview(a, name, input)),
-                        .input_label = shown.label,
-                        .input_text = shown.text,
+                        .input_label = dup(a, shown.label),
+                        .input_text = dup(a, shown.text),
                         .input_diff = shown.diff,
                     } }) catch {};
                 }
@@ -2576,31 +2609,31 @@ pub const App = struct {
             .cwd = self.project_dir,
             .loaded = true,
         };
-        self.chosen_model = self.models[0].id;
+        self.chosen_model = self.dupApp(self.models[0].id);
         const sa = self.sessionA();
-        try self.current.items.append(sa, .{ .user = .{ .text = "Add a native app client for oi. Keep the TUI and web UI, and make the app talk to oi serve.", .event_id = "e_user_1", .parent_id = "e_0" } });
+        try self.current.items.append(sa, .{ .user = .{ .text = "Add a native app client for oi. Keep the TUI and web UI, and make the app link the kernel directly.", .event_id = "e_user_1", .parent_id = "e_0" } });
         try self.current.items.append(sa, .{ .assistant = .{
             .open = false,
             .thinking = try initText(sa,
                 \\The request is for a native client that shares the same sessions as the TUI and web UI.
-                \\First check the HTTP API, then keep the conversation state in the app rather than linking the kernel.
+                \\First check how the kernel is embedded, then run it in this process instead of talking to a daemon.
                 \\The composer should stay out of the way and the conversation should read like a chat, not a terminal.
             ),
             .text = try initText(sa,
-                \\I'll add a native client under `app/`, built with nanoui, that talks to `oi serve`.
+                \\I'll add a native client under `app/`, built with nanoui, that links the oi kernel in this process.
                 \\
                 \\The shape:
                 \\
-                \\- **A shared client** for HTTP and the live `/events` stream.
+                \\- **An in-process backend** that opens the kernel and pumps its jobs on the main thread.
                 \\- **A conversation view** with sessions, tools, markdown, and approvals.
-                \\- **A local daemon**: reuse `oi serve` if it is running, otherwise start one.
+                \\- **No daemon**: the app owns the same engine the CLI does.
                 \\
                 \\```sh
                 \\cd app && zig build run
                 \\```
                 \\
                 \\- [x] Align the shell and timeline with the web client
-                \\- [ ] Verify task lists in markdown
+                \\- [x] Link the kernel instead of starting `oi serve`
                 \\
                 \\The TUI and web UI stay as they are.
             ),
@@ -2627,7 +2660,7 @@ pub const App = struct {
         try self.current.items.append(sa, .{ .assistant = .{
             .open = false,
             .text = try initText(sa,
-                \\The app is ready to run. `oi serve` is started on demand, so there is nothing else to set up.
+                \\The app is ready to run. The kernel runs in this process, so there is nothing else to set up.
                 \\
                 \\Ask oi to change the design or open a different session from the sidebar.
             ),
@@ -2637,7 +2670,7 @@ pub const App = struct {
         const demo_swarms =
             \\{"swarms":[
             \\{"id":"s_demo_swarm_a","request_id":"q_demo_a","parent_session_id":"s_demo_native","state":"done","description":"Review the conflict resolver in src/subagent.zig","report":"The resolver runs one per file, cancels a writer that arrives while it owns the path, and leaves conflict markers in place when it cannot merge.\n\nNo changes were needed.","footer":"1.8k in · 420 out","stop_reason":"end_turn","delivered":true,"tokens_in":1840,"tokens_out":420,"cost_usd":0.08},
-            \\{"id":"s_demo_swarm_b","request_id":"q_demo_b","parent_session_id":"s_demo_native","state":"running","description":"Add an HTTP route for swarm sessions"}
+            \\{"id":"s_demo_swarm_b","request_id":"q_demo_b","parent_session_id":"s_demo_native","state":"running","description":"Add a swarm session view to the native app"}
             \\],"queued":[]}
         ;
         self.applySwarms(demo_swarms);
@@ -2924,7 +2957,7 @@ fn permissionFrom(a: Allocator, v: Value, raw: Value, id: []const u8) Permission
 test "a new session stays a draft until its first prompt is sent" {
     const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
     defer a.deinit();
-    var client = try client_mod.Client.create(std.testing.allocator, undefined, "http://127.0.0.1:1", "");
+    var client = try client_mod.Client.createTest(std.testing.allocator);
     defer client.deinit();
     a.client = client;
 
@@ -2950,7 +2983,7 @@ test "a new session stays a draft until its first prompt is sent" {
 test "images are staged as base64 and restored when a prompt is rejected" {
     const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", false);
     defer a.deinit();
-    var client = try client_mod.Client.create(std.testing.allocator, undefined, "http://127.0.0.1:1", "");
+    var client = try client_mod.Client.createTest(std.testing.allocator);
     defer client.deinit();
     a.client = client;
     a.current.id = "s1";
@@ -3155,6 +3188,20 @@ test "a history reload keeps the model the user picked" {
     a.chosen_model = "";
     a.onSession(.{ .kind = .session, .status = 200, .body = @constCast(doc) });
     try std.testing.expectEqualStrings("old", a.chosen_model);
+}
+
+test "a chosen model survives a history arena reset" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-review", "dev", false);
+    defer a.deinit();
+    const doc =
+        \\{"id":"s1","title":"t","cwd":"/tmp","running":false,"path":[{"kind":"assistant","payload":{"src":"anthropic|old","content":[]}}]}
+    ;
+    a.current.id = "s1";
+    a.current.loaded = true;
+    a.chosen_model = a.dupSession("mine");
+    a.onSession(.{ .kind = .session, .status = 200, .body = @constCast(doc) });
+    try std.testing.expectEqualStrings("mine", a.chosen_model);
+    try std.testing.expectEqualStrings("mine", a.modelLabel());
 }
 
 test "an approval notice owns its rules after the session arena resets" {

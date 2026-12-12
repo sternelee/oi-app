@@ -1,6 +1,6 @@
 # Plugins
 
-Plugins are JavaScript files in `.oi/plugins/` or `~/.config/oi/plugins/`, or passed with `--plugin`. They can add tools, hooks, prompts, commands and agent profiles, keep timers, reach the network, call models and start sub-agents:
+Plugins are JavaScript files in `.oi/plugins/` or `~/.config/oi/plugins/`, or passed with `--plugin`. The native app adds plugins under its own `OI_CONFIG_DIR/plugins/` (Settings → Plugins) and writes their settings to that directory's `config.json`. They can add tools, hooks, prompts, commands and agent profiles, keep timers, reach the network, call models and start sub-agents:
 
 ```js
 oi.registerTool(
