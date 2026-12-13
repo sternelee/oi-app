@@ -1,6 +1,7 @@
 //! The app's state: sessions, the conversation on screen, and what the
 //! kernel's messages do to them. The view is in view.zig.
 const std = @import("std");
+const builtin = @import("builtin");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const Allocator = std.mem.Allocator;
@@ -10,6 +11,10 @@ const client_mod = @import("client.zig");
 const settings_state = @import("settings_state.zig");
 const jsonx = @import("jsonx.zig");
 const theme = @import("theme.zig");
+
+/// iOS and Android: the app runs on a phone, whose screen is narrow and
+/// driven by touch.
+pub const mobile = builtin.os.tag == .ios or builtin.abi.isAndroid();
 
 pub const SessionInfo = struct {
     id: []const u8,
@@ -327,7 +332,9 @@ pub const App = struct {
     slash_dismissed: bool = false,
     slash_text_len: usize = 0,
     show_models: bool = false,
-    show_sidebar: bool = true,
+    /// The sidebar starts open beside the conversation. A phone's screen has
+    /// no room for both, so there it starts closed.
+    show_sidebar: bool = !mobile,
     sidebar_w: f32 = 268,
     seq: u64 = 0,
     fallback_assistant: Assistant = .{},

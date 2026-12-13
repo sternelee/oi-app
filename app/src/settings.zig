@@ -8,7 +8,8 @@ const ui = nanoui.ui;
 const oi = @import("oi");
 const json = oi.json;
 const util = oi.util;
-const App = @import("app.zig").App;
+const app_mod = @import("app.zig");
+const App = app_mod.App;
 const State = @import("settings_state.zig").State;
 const Tab = @import("settings_state.zig").Tab;
 const ProviderRow = @import("settings_state.zig").ProviderRow;
@@ -17,7 +18,30 @@ const PluginRow = @import("settings_state.zig").PluginRow;
 const client_mod = @import("client.zig");
 const theme = @import("theme.zig");
 
+/// What this build runs on: a phone leaves out what it cannot use.
+const on_phone = app_mod.mobile;
+
 const max_file = 4 << 20;
+
+/// Whether Settings shows `page`. A phone has no plugins page: plugins are
+/// files kept in the config directory, which a phone offers no way to add.
+pub fn pageShown(phone: bool, page: Tab) bool {
+    return !(phone and page == .plugins);
+}
+
+/// Whether the MCP form offers stdio. A phone starts no server processes,
+/// so a server added there is reached over HTTP; one that is already stdio
+/// keeps its own fields when edited.
+pub fn stdioOffered(phone: bool) bool {
+    return !phone;
+}
+
+/// Whether the provider form puts two fields on one line: `API type` beside
+/// `Base URL`, and an env var name beside the API key. A phone has the width
+/// for one field a line, and no environment variable to name.
+pub fn sideBySide(phone: bool) bool {
+    return !phone;
+}
 
 const api_types = [_][]const u8{
     "openai-completions",
@@ -468,7 +492,7 @@ fn fillServer(a: *App, index: usize) void {
 fn newServer(a: *App) void {
     const s = &a.settings;
     s.server_editing = false;
-    s.mcp_http = false;
+    s.mcp_http = !stdioOffered(on_phone);
     s.m_name.clear();
     s.m_command.clear();
     s.m_args.clear();
@@ -702,46 +726,49 @@ fn addPluginFile(a: *App) void {
 pub fn view(a: *App, c: *ui.Context) void {
     ensureLoaded(a);
     const look = a.look;
-    const root = ui.div(c).row().sizeFull().itemsStretch().bg(look.paper).clip();
+    const root = ui.div(c).column().sizeFull().bg(look.paper).clip();
     defer root.end();
-    rail(a, c);
-    _ = ui.div(c).w(1).h(c.size.h).bg(look.line).end();
-    content(a, c);
+    header(a, c);
+    tabBar(a, c);
+    _ = ui.div(c).h(1).wFull().bg(look.line).end();
+    body(a, c);
     if (a.settings.api_open and a.settings.tab == .providers) apiMenu(a, c);
 }
 
-fn rail(a: *App, c: *ui.Context) void {
+/// What this screen is, and the way out of it.
+fn header(a: *App, c: *ui.Context) void {
+    const look = a.look;
+    // The same 26 pt inset as the body below, so the mark, the first tab's rule
+    // and the cards share a left edge.
+    const head = ui.div(c).row().wFull().h(56).pl(26).pr(26).itemsCenter().gap(10);
+    defer head.end();
+    themeMark(a, c, 28, 8);
+    ui.text(c, "Settings", .{ .size = 15, .weight = .semibold, .color = look.heading });
+    ui.text(c, "oi-app", .{ .size = 10.5, .color = look.faint });
+    ui.spacer(c);
+    if (ui.button(c, "Done", .{ .variant = .primary, .size = 12 }).clicked) close(a);
+}
+
+/// The pages as tabs across the top, and, at the right, where the files are.
+fn tabBar(a: *App, c: *ui.Context) void {
     const look = a.look;
     const s = &a.settings;
-    const side = ui.div(c).column().w(228).h(c.size.h).p(14).gap(3).bg(look.sidebar);
-    defer side.end();
-    {
-        const head = ui.div(c).row().wFull().h(44).itemsCenter().gap(9);
-        defer head.end();
-        themeMark(a, c, 28, 8);
-        const titles = ui.div(c).column().grow().gap(0);
-        defer titles.end();
-        ui.text(c, "Settings", .{ .size = 15, .weight = .semibold, .color = look.heading });
-        ui.text(c, "oi-app", .{ .size = 10.5, .color = look.faint });
-    }
+    const bar = ui.div(c).row().wFull().h(40).pl(26).pr(26).itemsEnd().gap(2);
+    defer bar.end();
+    tab(a, c, .providers, "Providers", "key");
+    tab(a, c, .mcp, "MCP", "server.rack");
+    if (pageShown(on_phone, .plugins)) tab(a, c, .plugins, "Plugins", "puzzlepiece.extension");
     ui.spacer(c);
-    ui.text(c, "CONFIGURATION", .{ .size = 9.5, .weight = .semibold, .color = look.faint });
-    tabRow(a, c, .providers, "Providers", "key");
-    tabRow(a, c, .mcp, "MCP", "server.rack");
-    tabRow(a, c, .plugins, "Plugins", "puzzlepiece.extension");
-    ui.spacer(c);
-    {
-        ui.text(c, "Saved in", .{ .size = 10, .color = look.faint });
-        const path = ui.div(c).wFull().p(7).rounded(6).bg(look.soft).border(look.line);
-        defer path.end();
-        ui.text(c, if (s.dir.len > 0) s.dir else "(no config directory)", .{
-            .size = 10,
-            .mono = true,
-            .color = look.theme.muted,
-            .wrap = true,
-        });
-    }
-    if (ui.button(c, "Done", .{ .variant = .primary, .size = 12, .width = .fill }).clicked) close(a);
+    const saved = ui.div(c).column().maxW(@max(160, c.size.w * 0.4)).minW(0).gap(2).pb(6);
+    defer saved.end();
+    ui.text(c, "Saved in", .{ .size = 9.5, .color = look.faint });
+    ui.text(c, if (s.dir.len > 0) s.dir else "(no config directory)", .{
+        .size = 10,
+        .mono = true,
+        .color = look.theme.muted,
+        .truncate = .middle,
+        .max_lines = 1,
+    });
 }
 
 fn themeMark(a: *App, c: *ui.Context, size: f32, radius: f32) void {
@@ -751,55 +778,50 @@ fn themeMark(a: *App, c: *ui.Context, size: f32, radius: f32) void {
     theme.mark(c, look, size * 0.58);
 }
 
-fn tabRow(a: *App, c: *ui.Context, tab: Tab, label: []const u8, icon: []const u8) void {
+/// One tab: its icon and name over a rule that takes the accent's color
+/// while the tab is the one selected.
+fn tab(a: *App, c: *ui.Context, page: Tab, label: []const u8, icon: []const u8) void {
     const look = a.look;
-    const active = a.settings.tab == tab;
-    const row = ui.div(c).row().wFull().h(34).px(9).gap(8).itemsCenter().rounded(6).bg(if (active) look.accent_soft else look.sidebar).hover(look.hover).control();
-    defer row.end();
-    c.addA11y(row.index, .button, label, "settings tab", active, true);
-    ui.icon(c, icon, .{ .size = 12, .color = if (active) look.primary else look.theme.muted });
-    ui.text(c, label, .{ .size = 12.5, .weight = if (active) .medium else .regular, .color = if (active) look.primary_text else look.theme.text });
-    if (row.clicked()) {
-        if (a.settings.tab != tab) a.settings.setStatus("", false);
+    const active = a.settings.tab == page;
+    // The hover belongs to the control: a child that takes hover would take
+    // the click too.
+    const col = ui.div(c).column().h(40).px(10).hover(look.hover).control();
+    defer col.end();
+    c.addA11y(col.index, .tab, label, "settings", active, true);
+    {
+        const row = ui.div(c).row().grow().wFull().itemsCenter().justifyCenter().gap(6);
+        defer row.end();
+        ui.icon(c, icon, .{ .size = 12, .color = if (active) look.primary else look.theme.muted });
+        ui.text(c, label, .{ .size = 12.5, .weight = if (active) .medium else .regular, .color = if (active) look.primary_text else look.theme.text });
+    }
+    _ = ui.div(c).h(2).wFull().rounded(1).bg(if (active) look.primary else look.paper.alpha(0)).end();
+    if (col.clicked()) {
+        if (a.settings.tab != page) a.settings.setStatus("", false);
         a.settings.api_open = false;
-        a.settings.tab = tab;
+        a.settings.tab = page;
     }
 }
 
-fn content(a: *App, c: *ui.Context) void {
+/// The selected page, below the tabs: what it is for, the last save's
+/// status, then its forms.
+fn body(a: *App, c: *ui.Context) void {
     const look = a.look;
     const s = &a.settings;
-    const col = ui.div(c).column().grow().h(c.size.h).bg(look.paper);
-    defer col.end();
-    {
-        const head = ui.div(c).row().wFull().h(64).px(28).itemsCenter().gap(12);
-        defer head.end();
-        {
-            const words = ui.div(c).column().grow().gap(1);
-            defer words.end();
-            const title = switch (s.tab) {
-                .providers => "Providers",
-                .mcp => "MCP servers",
-                .plugins => "Plugins",
-            };
-            const subtitle = switch (s.tab) {
-                .providers => "API keys, endpoints and models. Credentials are kept in the OS keychain.",
-                .mcp => "stdio and streamable HTTP servers loaded from this app's mcp.json.",
-                .plugins => "JavaScript tools and commands from this app's plugins directory.",
-            };
-            ui.text(c, title, .{ .size = 18, .weight = .semibold, .color = look.heading });
-            ui.text(c, subtitle, .{ .size = 11.5, .color = look.theme.muted, .truncate = .ellipsis, .max_lines = 1 });
-        }
-        if (ui.button(c, "Done", .{ .variant = .secondary, .size = 12 }).clicked) close(a);
-    }
-    _ = ui.div(c).h(1).wFull().bg(look.line).end();
-    const body = ui.div(c).column().wFull().grow().p(26).gap(14).scrollY();
-    c.node(body.index).style.scrollbar = .{ .overlay = look.line_strong };
-    defer body.end();
+    const scroll = ui.div(c).column().wFull().grow().p(26).pt(18).gap(14).scrollY();
+    c.node(scroll.index).style.scrollbar = .{ .overlay = look.line_strong };
+    defer scroll.end();
     const inner = ui.div(c).column().wFull().maxW(780).gap(14);
     defer inner.end();
+    // A page this platform does not show (plugins on a phone) is the first one.
+    const page: Tab = if (pageShown(on_phone, s.tab)) s.tab else .providers;
+    const subtitle = switch (page) {
+        .providers => "API keys, endpoints and models. Credentials are kept in the OS keychain.",
+        .mcp => if (stdioOffered(on_phone)) "stdio and streamable HTTP servers loaded from this app's mcp.json." else "Streamable HTTP servers loaded from this app's mcp.json.",
+        .plugins => "JavaScript tools and commands from this app's plugins directory.",
+    };
+    ui.text(c, subtitle, .{ .size = 11.5, .color = look.theme.muted, .wrap = true });
     if (s.status.len > 0) statusPill(a, c);
-    switch (s.tab) {
+    switch (page) {
         .providers => providersPage(a, c),
         .mcp => mcpPage(a, c),
         .plugins => pluginsPage(a, c),
@@ -861,7 +883,7 @@ fn providersPage(a: *App, c: *ui.Context) void {
     row2(a, c, &s.p_id, "Provider id", "openai", &s.p_name, "Display name", "OpenAI");
     apiAndBase(a, c);
     area(a, c, &s.p_models, "Models", "One model id per line", 3);
-    row2Secret(a, c, &s.p_key_env, "API key env var", "OPENAI_API_KEY", &s.p_key, "API key (stored in Keychain)", "sk-…");
+    keyFields(a, c);
     {
         const buttons = ui.div(c).row().wFull().gap(8).itemsCenter();
         defer buttons.end();
@@ -905,8 +927,13 @@ fn mcpPage(a: *App, c: *ui.Context) void {
         const buttons = ui.div(c).row().gap(6).itemsCenter();
         defer buttons.end();
         ui.text(c, "Transport", .{ .size = 10.5, .color = look.theme.muted });
-        if (ui.button(c, "stdio", .{ .variant = if (!s.mcp_http) .primary else .secondary, .size = 11 }).clicked) s.mcp_http = false;
-        if (ui.button(c, "HTTP", .{ .variant = if (s.mcp_http) .primary else .secondary, .size = 11 }).clicked) s.mcp_http = true;
+        if (stdioOffered(on_phone)) {
+            if (ui.button(c, "stdio", .{ .variant = if (!s.mcp_http) .primary else .secondary, .size = 11 }).clicked) s.mcp_http = false;
+            if (ui.button(c, "HTTP", .{ .variant = if (s.mcp_http) .primary else .secondary, .size = 11 }).clicked) s.mcp_http = true;
+        } else {
+            // An entry that is stdio keeps showing what it is; nothing new can be.
+            ui.text(c, if (s.mcp_http) "HTTP" else "stdio", .{ .size = 12, .weight = .medium, .color = look.theme.text });
+        }
     }
     if (s.mcp_http) {
         fieldFull(a, c, &s.m_url, "URL", "https://example.com/mcp");
@@ -1017,14 +1044,17 @@ fn fieldWith(a: *App, c: *ui.Context, buffer: *ui.TextBuffer, label: []const u8,
     });
 }
 
-/// Two columns in the provider form share one width so `Provider id`,
-/// `API type` and `API key env var` line up on the left, and `Display name`,
-/// `Base URL` and the key field line up on the right.
+/// The width the form has inside its card: the settings body is capped at
+/// `maxW(780)`, less the body's padding (26 a side) and the card's (15).
+fn formWidth(c: *const ui.Context) f32 {
+    return @min(c.size.w - 52 - 30, 780 - 30);
+}
+
 const form_col_gap: f32 = 12;
+
+/// Two fields on one line share one width, so they line up.
 fn formColumnWidth(c: *const ui.Context) f32 {
-    // The settings body is capped at `maxW(780)` (card inner width = 750).
-    const card_inner = @min(c.size.w - 228 - 1 - 52 - 30, 780 - 30);
-    return @max(120, (card_inner - form_col_gap) / 2);
+    return @max(120, (formWidth(c) - form_col_gap) / 2);
 }
 
 fn fieldSized(a: *App, c: *ui.Context, buffer: *ui.TextBuffer, label: []const u8, placeholder: []const u8, secret: bool, width: ?f32) void {
@@ -1077,20 +1107,36 @@ fn row2(a: *App, c: *ui.Context, b1: *ui.TextBuffer, l1: []const u8, p1: []const
     fieldSized(a, c, b2, l2, p2, false, w);
 }
 
-fn row2Secret(a: *App, c: *ui.Context, b1: *ui.TextBuffer, l1: []const u8, p1: []const u8, b2: *ui.TextBuffer, l2: []const u8, p2: []const u8) void {
-    const w = formColumnWidth(c);
-    const row = ui.div(c).row().wFull().gap(form_col_gap).itemsStart();
-    defer row.end();
-    fieldSized(a, c, b1, l1, p1, false, w);
-    fieldSized(a, c, b2, l2, p2, true, w);
+/// The API key, and on a desktop the environment variable that may name it
+/// instead. One is stored in the keychain, the other read from the
+/// environment at startup; a phone sets no environment, so it gets the key
+/// alone, across the whole form.
+fn keyFields(a: *App, c: *ui.Context) void {
+    const s = &a.settings;
+    if (sideBySide(on_phone)) {
+        const w = formColumnWidth(c);
+        const row = ui.div(c).row().wFull().gap(form_col_gap).itemsStart();
+        defer row.end();
+        fieldSized(a, c, &s.p_key_env, "API key env var", "OPENAI_API_KEY", false, w);
+        fieldSized(a, c, &s.p_key, "API key (stored in Keychain)", "sk-…", true, w);
+        return;
+    }
+    fieldSized(a, c, &s.p_key, "API key (stored in Keychain)", "sk-…", true, formWidth(c));
 }
 
-/// API type and base URL, side by side. The type is a real select: a
-/// button showing the choice and a popup list, not free text.
+/// API type and base URL: side by side on a desktop, one a line on a phone.
+/// The type is a real select: a button showing the choice and a popup list,
+/// not free text.
 fn apiAndBase(a: *App, c: *ui.Context) void {
-    const w = formColumnWidth(c);
-    const row = ui.div(c).row().wFull().gap(form_col_gap).itemsStart();
-    defer row.end();
+    if (sideBySide(on_phone)) {
+        const w = formColumnWidth(c);
+        const row = ui.div(c).row().wFull().gap(form_col_gap).itemsStart();
+        defer row.end();
+        apiSelect(a, c, w);
+        fieldSized(a, c, &a.settings.p_base, "Base URL", "https://api.example.com/v1", false, w);
+        return;
+    }
+    const w = formWidth(c);
     apiSelect(a, c, w);
     fieldSized(a, c, &a.settings.p_base, "Base URL", "https://api.example.com/v1", false, w);
 }

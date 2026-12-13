@@ -90,12 +90,9 @@ fn resolveCwd(io: std.Io, env: *const std.process.Environ.Map, a: std.mem.Alloca
     return p;
 }
 
-/// The GUI's own config home. It is deliberately separate from the CLI's
-/// `~/.config/oi`: providers, MCP servers, plugins and GUI permissions all
-/// live here, and `OI_CONFIG_DIR` points the kernel at it. The path is shown
-/// in Settings and can be overridden with `--config-dir` or
-/// `OI_APP_CONFIG_DIR`.
-fn resolveConfigDir(io: std.Io, env: *const std.process.Environ.Map, a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+/// Where the GUI's config home is, before it is created: `--config-dir`,
+/// else `OI_APP_CONFIG_DIR`, else the platform's default below.
+pub fn configDirPath(io: std.Io, env: *const std.process.Environ.Map, a: std.mem.Allocator, raw: []const u8) ![]const u8 {
     var chosen = raw;
     if (chosen.len == 0) chosen = env.get("OI_APP_CONFIG_DIR") orelse "";
     if (chosen.len == 0) {
@@ -109,9 +106,39 @@ fn resolveConfigDir(io: std.Io, env: *const std.process.Environ.Map, a: std.mem.
             chosen = try std.fmt.allocPrint(a, "{s}/oi-app", .{base});
         }
     }
-    const dir = try resolveCwd(io, env, a, chosen);
+    return resolveCwd(io, env, a, chosen);
+}
+
+/// The GUI's own config home. It is deliberately separate from the CLI's
+/// `~/.config/oi`: providers, MCP servers, plugins and GUI permissions all
+/// live here, and `OI_CONFIG_DIR` points the kernel at it. The path is shown
+/// in Settings and can be overridden with `--config-dir` or
+/// `OI_APP_CONFIG_DIR`.
+fn resolveConfigDir(io: std.Io, env: *const std.process.Environ.Map, a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const dir = try configDirPath(io, env, a, raw);
     try std.Io.Dir.cwd().createDirPath(io, dir);
     return dir;
+}
+
+/// Android starts an app with no `$HOME`. Every path the app and the kernel
+/// derive from it (the config home, the kernel's `~/.local/share/oi` session
+/// store and `~/.cache/oi`) would hang off the root of the file system,
+/// where nothing can be created, and the app would exit at once. The app's
+/// own folder stands in as its home. iOS sets `$HOME` to the app's sandbox
+/// container, and keeps it.
+pub fn ensureHome(env: *std.process.Environ.Map, fallback: []const u8) !void {
+    const home = env.get("HOME") orelse "";
+    if (home.len > 0 or fallback.len == 0) return;
+    try env.put("HOME", fallback);
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+/// Puts `value` in the process's own environment, beside the map the kernel
+/// reads its paths from.
+pub fn exportEnv(a: std.mem.Allocator, name: [*:0]const u8, value: []const u8) void {
+    const z = a.dupeSentinel(u8, value, 0) catch return;
+    _ = setenv(name, z, 1);
 }
 
 fn onClose(ctx: *anyopaque, _: *nanoui.Window) void {
@@ -138,6 +165,30 @@ pub fn main(init: std.process.Init) !u8 {
         w.interface.print("oi-app {s}\n", .{build_options.version}) catch {};
         w.interface.flush() catch {};
         return 0;
+    }
+    if (comptime builtin.abi.isAndroid()) {
+        // nanoui copied the activity's folders as the app started.
+        const app_home = nanoui.path(arena, .home, "oi-app") catch "";
+        if (app_home.len == 0) {
+            std.debug.print("oi-app: Android gave the app no folder of its own.\n", .{});
+            return 1;
+        }
+        try ensureHome(init.environ_map, app_home);
+        // The kernel's secret store finds its fallback file through the
+        // process's own environment (`src/secrets.zig` reads `HOME` with
+        // getenv), not through the map above. With no keychain on Android,
+        // that 0600 file is where an API key goes, so it is set there too.
+        exportEnv(arena, "HOME", app_home);
+        // Android has no /tmp: temporary files go to the app's cache.
+        const tmpdir = init.environ_map.get("TMPDIR") orelse "";
+        if (tmpdir.len == 0) {
+            if (nanoui.path(arena, .temp, "oi-app")) |tmp| {
+                if (tmp.len > 0) {
+                    try init.environ_map.put("TMPDIR", tmp);
+                    exportEnv(arena, "TMPDIR", tmp);
+                }
+            } else |_| {}
+        }
     }
     const cwd = try resolveCwd(init.io, init.environ_map, arena, opts.cwd);
     const config_dir = try resolveConfigDir(init.io, init.environ_map, arena, opts.config_dir);

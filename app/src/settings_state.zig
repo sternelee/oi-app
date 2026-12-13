@@ -1,8 +1,13 @@
 //! State and form buffers for the native Settings pages. Kept apart from
 //! `app.zig` and `settings.zig` so both can use it without an import cycle.
 const std = @import("std");
+const builtin = @import("builtin");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
+
+/// iOS and Android. iOS cannot start a process and Android only the
+/// system's shell, so an MCP server added on a phone is reached over HTTP.
+const on_phone = builtin.os.tag == .ios or builtin.abi.isAndroid();
 
 pub const Tab = enum { providers, mcp, plugins };
 
@@ -58,7 +63,8 @@ pub const State = struct {
     servers: []ServerRow = &.{},
     server_editing: bool = false,
     selected_server: usize = 0,
-    mcp_http: bool = false,
+    /// The form's transport. A new server is HTTP on a phone.
+    mcp_http: bool = on_phone,
 
     plugins: []PluginRow = &.{},
     selected_plugin: usize = 0,

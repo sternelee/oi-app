@@ -219,6 +219,9 @@ fn sidebar(a: *App, c: *ui.Context) void {
         appIcon(a, c, 30, 8);
         ui.text(c, "oi", .{ .size = 17, .weight = .bold, .color = look.heading, .tracking = -0.3 });
         ui.spacer(c);
+        // The sidebar's own button closes it; closed, the conversation's
+        // header shows it again at its left end.
+        sidebarToggle(a, c);
     }
 
     {
@@ -544,6 +547,9 @@ fn header(a: *App, c: *ui.Context) void {
     {
         const row = ui.div(c).row().wFull().h(56).px(20).gap(10).itemsCenter();
         defer row.end();
+        // No sidebar on screen: its button leads the header, over where the
+        // sidebar opens.
+        if (!a.show_sidebar) sidebarToggle(a, c);
         if (a.viewingSwarm()) {
             const back = ui.div(c).row().h(28).maxW(190).px(8).gap(5).itemsCenter().rounded(6).border(look.line).bg(look.raised).hover(look.hover).control();
             defer back.end();
@@ -596,18 +602,23 @@ fn header(a: *App, c: *ui.Context) void {
             ui.icon(c, "gearshape", .{ .size = 12, .color = look.theme.muted });
             if (settings.clicked()) settings_view.open(a);
         }
-        {
-            const toggle = ui.div(c).size(30, 30).center().rounded(6).hover(look.hover).control();
-            defer toggle.end();
-            c.addA11y(toggle.index, .button, if (a.show_sidebar) "Hide sidebar" else "Show sidebar", "", false, true);
-            ui.icon(c, "sidebar.left", .{ .size = 12, .color = look.theme.muted });
-            if (toggle.clicked()) {
-                a.show_sidebar = !a.show_sidebar;
-                c.changed = true;
-            }
-        }
     }
     _ = ui.div(c).h(1).wFull().bg(look.line).end();
+}
+
+/// Hides or shows the sidebar. It sits at the right end of the sidebar's
+/// own head while the sidebar is open, and at the left end of the
+/// conversation's header while it is closed.
+fn sidebarToggle(a: *App, c: *ui.Context) void {
+    const look = a.look;
+    const toggle = ui.div(c).size(30, 30).center().rounded(6).hover(look.hover).control();
+    defer toggle.end();
+    c.addA11y(toggle.index, .button, if (a.show_sidebar) "Hide sidebar" else "Show sidebar", "", false, true);
+    ui.icon(c, "sidebar.left", .{ .size = 12, .color = look.theme.muted });
+    if (toggle.clicked()) {
+        a.show_sidebar = !a.show_sidebar;
+        c.changed = true;
+    }
 }
 
 fn sessionMenu(a: *App, c: *ui.Context) void {

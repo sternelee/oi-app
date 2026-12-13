@@ -170,7 +170,7 @@ pub const Client = struct {
         batch.deinit(self.gpa);
         e.pump();
         if (e.hasMessages()) {
-            if (self.window) |w| w.redrawFromAnyThread();
+            if (self.window) |w| w.redraw();
         }
         if (e.active()) self.schedule(e.nextDelay());
     }

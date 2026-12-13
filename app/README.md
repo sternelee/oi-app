@@ -1,6 +1,6 @@
 # oi app
 
-oi's native desktop client, built with [nanoui](https://github.com/justrach/nanoui) in Zig. It is a conversation with the oi kernel running **in the same process**, drawn as a native GPU window: no webview, no HTML, no JavaScript, and no `oi serve` daemon.
+oi's native client, built with [nanoui](https://github.com/justrach/nanoui) in Zig: a desktop app, and the same app on iOS and Android ([docs/mobile.md](../docs/mobile.md)). It is a conversation with the oi kernel running **in the same process**, drawn as a native GPU window: no webview, no HTML, no JavaScript, and no `oi serve` daemon.
 
 The TUI and web UI are unchanged; this is another client of the same kernel. Sessions, tools, approvals, sub-agents and swarms all run in the app process, against the same SQLite store the other clients use.
 
@@ -44,15 +44,17 @@ Default locations:
 - macOS: `~/Library/Application Support/oi-app`
 - Windows: `%APPDATA%\oi-app`
 - Linux: `$XDG_CONFIG_HOME/oi-app` (or `~/.config/oi-app`)
+- iOS: the app's sandbox container, `Library/Application Support/oi-app`
+- Android: the app's own data folder, `.config/oi-app` (Android starts an app with no `$HOME`; the app's folder stands in as its home)
 
 Override with `--config-dir DIR` or `OI_APP_CONFIG_DIR`. The path is shown at
-the bottom of the Settings rail. Provider API keys go to the OS keychain (or
+the right of the Settings tab bar. Provider API keys go to the OS keychain (or
 the same 0600 fallback file the CLI uses), never into `config.json`.
 
 ## Settings
 
-Press `⌘,` or the gear in the header. Three pages, all saved in the app's
-config directory:
+Press `⌘,` or the gear in the header. Three pages, switched by the tabs across
+the top, all saved in the app's config directory:
 
 - **Providers**: default model; add/edit/remove provider entries; built-in
   endpoints or custom API type, base URL and model ids; API keys stored as
@@ -61,6 +63,11 @@ config directory:
   app's `mcp.json`; credentials are `{"env": ...}` or `{"keychain": ...}`.
 - **Plugins**: add a `.js` file, enable/disable, edit `options` and allowed
   hosts, and remove plugins.
+
+On iOS and Android there is no Plugins page, and an MCP server is added over
+HTTP only: the form has no stdio transport, since a phone starts no server
+processes. The provider form gives API type, Base URL and the API key a line
+each, and has no env var field: a phone sets no environment.
 
 Saving writes the file and restarts the in-process kernel. It refuses while a
 turn is running; if the new configuration cannot open, the previous file is
@@ -83,7 +90,7 @@ The UI shares its layout, palette and interactions with the web client (`web/src
 - **Swarm sessions**: `/swarm <task>` starts a temporary parallel session in the same working tree and branch, even while a turn or another prompt is running. Several run at once; each appears as its own card with its state and, when it finishes, its report, and every swarm is also listed under its parent conversation in the sidebar. Click either to read that swarm's own conversation (live while it runs, its history after), read-only, with Back (or `⌘[`) returning to the parent. `/swarm` lists them, `/swarm stop <id|all>` (or Stop all) cancels them, and the app polls while one runs so reports land without a reload.
 - **Inline approvals**: a warning callout above the composer shows the tool, summary, command or colored diff, what *Always allow* saves, and Reject / Always allow / Allow.
 - **Model picker**: a three-column popup with Favorites and providers (connected first), searchable models, reasoning effort, and Standard/Fast speed.
-- **Wide mode**: the button at the right of the header hides the sidebar (`⌘\`).
+- **Wide mode**: the sidebar's button hides it (`⌘\`). The button sits at the right of the sidebar's head while the sidebar is open, and at the left of the header while it is closed; on iOS and Android the sidebar starts closed.
 - **Refresh** with `⌘R`, **focus composer** with `⌘K`, and **leave a swarm session** with `⌘[`.
 
 ## How it runs
@@ -110,6 +117,29 @@ mise x -- zig build test
 ```sh
 ./zig-out/bin/oi-app --demo --nanoui-script='click:Ask oi to do something…;type:hello;key:enter;live:2' --nanoui-snapshot=/tmp/oi-app.png
 ```
+
+## Android and iOS
+
+The same app builds for phones; what a phone changes is in
+[docs/mobile.md](../docs/mobile.md).
+
+```sh
+# Android: zig-out/android/oi.apk (needs the SDK, the NDK and Java), then
+# install and run it on the device adb sees
+zig build -Dtarget=aarch64-linux-android
+zig build run -Dtarget=aarch64-linux-android
+
+# iOS Simulator: zig-out/ios/oi.app (needs Xcode), then install and run it
+# in the booted Simulator. Zig 0.17.1 cannot target iOS as it ships: the
+# script makes a patched copy of its lib folder and prints the flag for it.
+zig build $(sh zig-pkg/nanoui-*/tools/ios/zig-lib.sh) -Dtarget=aarch64-ios-simulator
+zig build $(sh zig-pkg/nanoui-*/tools/ios/zig-lib.sh) run -Dtarget=aarch64-ios-simulator
+```
+
+On a phone the kernel's model calls do not work yet: iOS has no root
+certificates for `std.http.Client` to find, and nothing is signed for a
+device. The app itself starts, opens the kernel and keeps its store inside
+its own folder on both.
 
 ## Package (macOS)
 

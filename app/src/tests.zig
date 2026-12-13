@@ -4,6 +4,9 @@ const ui = nanoui.ui;
 const app_mod = @import("app.zig");
 const view = @import("view.zig");
 const client_mod = @import("client.zig");
+const entry = @import("main.zig");
+const settings_state = @import("settings_state.zig");
+const settings_view = @import("settings.zig");
 const App = app_mod.App;
 const parseSwarmCommand = app_mod.parseSwarmCommand;
 
@@ -439,6 +442,53 @@ test "the sidebar toggle widens the conversation" {
     try std.testing.expect(widest > 500 and widest <= 768);
 }
 
+/// The on-screen rect of the button labelled `label`, or null.
+fn buttonRect(t: *ui.Tester, arena: std.mem.Allocator, label: []const u8) !?ui.Rect {
+    var els: std.ArrayList(ui.access.Element) = .empty;
+    try ui.access.tree(&t.ctx, arena, &els);
+    var found: ?ui.Rect = null;
+    for (els.items) |e| {
+        if (e.role != .button or !std.mem.eql(u8, e.label, label)) continue;
+        // Exactly one: a second would be a button drawn twice.
+        try std.testing.expect(found == null);
+        found = e.rect;
+    }
+    return found;
+}
+
+test "the sidebar's button is in the sidebar, or leads the header when closed" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
+    defer a.deinit();
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    t.settle(0.1);
+    try std.testing.expect(a.show_sidebar);
+
+    // Open: "Hide sidebar" is the sidebar's own, at the right end of its head.
+    const hide = (try buttonRect(&t, arena.allocator(), "Hide sidebar")) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(hide.x > a.sidebar_w / 2 and hide.x + hide.w <= a.sidebar_w);
+    try std.testing.expect(hide.y < 58);
+    try std.testing.expect((try buttonRect(&t, arena.allocator(), "Show sidebar")) == null);
+
+    t.click(hide.x + hide.w / 2, hide.y + hide.h / 2);
+    t.frame();
+    try std.testing.expect(!a.show_sidebar);
+
+    // Closed: "Show sidebar" is the first thing in the conversation's header,
+    // over where the sidebar opens, and nothing hides it any more.
+    const show = (try buttonRect(&t, arena.allocator(), "Show sidebar")) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(show.x >= 20 and show.x <= 24);
+    try std.testing.expect(show.y >= 12 and show.y + show.h <= 44);
+    try std.testing.expect((try buttonRect(&t, arena.allocator(), "Hide sidebar")) == null);
+
+    t.click(show.x + show.w / 2, show.y + show.h / 2);
+    t.frame();
+    try std.testing.expect(a.show_sidebar);
+}
+
 test "the model picker opens and shows the catalog" {
     const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
     defer a.deinit();
@@ -747,12 +797,14 @@ test "provider form inputs share one width and stay inside the card" {
     try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 1400, .scale = 1 });
     defer t.deinit();
     t.settle(0.1);
-    var rects: [5]ui.Rect = undefined;
+    // The bordered single-line inputs, top to bottom: the default model's,
+    // then the new provider form's two columns of three.
+    var rects: [7]ui.Rect = undefined;
     var n_found: usize = 0;
     for (t.ctx.nodes.items) |n| switch (n.content) {
         .none => {
-            if (n.style.border != null and n.rect.h > 25 and n.rect.h < 36 and n.rect.y > 320 and n.rect.w > 300 and ((n.rect.x > 260 and n.rect.x < 275) or (n.rect.x > 645 and n.rect.x < 655))) {
-                if (n_found < 5) {
+            if (n.style.border != null and n.rect.h > 25 and n.rect.h < 36 and n.rect.w > 300) {
+                if (n_found < 7) {
                     rects[n_found] = n.rect;
                     n_found += 1;
                 }
@@ -760,10 +812,126 @@ test "provider form inputs share one width and stay inside the card" {
         },
         else => {},
     };
-    try std.testing.expectEqual(@as(usize, 5), n_found);
-    for (rects[0..5], 0..) |r, i| {
-        const expected_x: f32 = if (i % 2 == 0) rects[0].x else rects[1].x;
-        try std.testing.expectApproxEqAbs(expected_x, r.x, 0.5);
-        try std.testing.expectApproxEqAbs(rects[0].w, r.w, 0.5);
+    try std.testing.expectEqual(@as(usize, 7), n_found);
+    const form = rects[1..7];
+    for (form, 0..) |r, i| {
+        const column: ui.Rect = if (i % 2 == 0) form[0] else form[1];
+        try std.testing.expectApproxEqAbs(column.x, r.x, 0.5);
+        try std.testing.expectApproxEqAbs(form[0].w, r.w, 0.5);
+        // Rows: left and right on one line.
+        try std.testing.expectApproxEqAbs(form[i ^ 1].y, r.y, 0.5);
     }
+    // No side rail: the form starts at the window's left, inside its padding.
+    try std.testing.expect(form[0].x < 60);
+    try std.testing.expectApproxEqAbs(form[0].x + form[0].w + 12, form[1].x, 0.5);
+}
+
+test "settings shows its pages as tabs across the top, with no side rail" {
+    const a = try App.init(std.testing.allocator, undefined, "/tmp/oi-app-demo", "dev", true);
+    defer a.deinit();
+    a.settings_open = true;
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(a, view.view), .{ .width = 1180, .height = 800, .scale = 1 });
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    t.settle(0.1);
+
+    // Three tabs on one line near the top, taking little of the width.
+    var tabs: [3]ui.Rect = undefined;
+    var names: [3][]const u8 = undefined;
+    var n_tabs: usize = 0;
+    var selected: usize = 0;
+    var dones: usize = 0;
+    for (t.ctx.a11y_items.items) |item| {
+        if (item.role == .tab) {
+            if (n_tabs < 3) {
+                tabs[n_tabs] = t.ctx.nodes.items[item.node_index].rect;
+                names[n_tabs] = try arena.allocator().dupe(u8, item.label);
+            }
+            n_tabs += 1;
+            if (item.selected) selected += 1;
+        }
+        if (item.role == .button and std.mem.eql(u8, item.label, "Done")) dones += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), n_tabs);
+    try std.testing.expectEqual(@as(usize, 1), selected);
+    try std.testing.expectEqual(@as(usize, 1), dones);
+    try std.testing.expectEqualStrings("Providers", names[0]);
+    try std.testing.expectEqualStrings("MCP", names[1]);
+    try std.testing.expectEqualStrings("Plugins", names[2]);
+    for (tabs) |r| {
+        try std.testing.expect(r.y >= 56 and r.y + r.h <= 97);
+        try std.testing.expectApproxEqAbs(tabs[0].y, r.y, 0.5);
+    }
+    try std.testing.expect(tabs[0].x >= 24 and tabs[0].x <= 28);
+    try std.testing.expect(tabs[2].x + tabs[2].w < 300);
+    // They get a finger's room.
+    for (tabs) |r| try std.testing.expect(r.h >= 40 and r.w >= 44);
+
+    // One is the page shown; the others are a tap away.
+    try std.testing.expect(t.containsText("Provider id"));
+    try std.testing.expect(!t.containsText("plugins directory"));
+    const mcp = tabs[1];
+    t.click(mcp.x + mcp.w / 2, mcp.y + mcp.h / 2);
+    t.frame();
+    try std.testing.expectEqual(settings_state.Tab.mcp, a.settings.tab);
+    try std.testing.expect(!t.containsText("Provider id"));
+    try std.testing.expect(t.containsText("Command"));
+    const plugins = tabs[2];
+    t.click(plugins.x + plugins.w / 2, plugins.y + plugins.h / 2);
+    t.frame();
+    try std.testing.expectEqual(settings_state.Tab.plugins, a.settings.tab);
+    try std.testing.expect(t.containsText("plugins directory"));
+}
+
+test "without a home directory the app keeps its settings in its own folder" {
+    // Android starts an app with no `$HOME`: the app's own folder stands in.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    try entry.ensureHome(&env, "");
+    try std.testing.expect(env.get("HOME") == null);
+
+    try entry.ensureHome(&env, "/data/user/0/dev.oi.app");
+    try std.testing.expectEqualStrings("/data/user/0/dev.oi.app", env.get("HOME").?);
+    const dir = try entry.configDirPath(io, &env, a, "");
+    try std.testing.expect(std.mem.startsWith(u8, dir, "/data/user/0/dev.oi.app/"));
+    try std.testing.expect(std.mem.endsWith(u8, dir, "/oi-app"));
+
+    // A home the system set (a desktop's, an iOS sandbox container) is kept.
+    env.put("HOME", "/var/mobile/Containers/Data/Application/aa") catch unreachable;
+    try entry.ensureHome(&env, "/data/user/0/dev.oi.app");
+    try std.testing.expectEqualStrings("/var/mobile/Containers/Data/Application/aa", env.get("HOME").?);
+    // So is one the app was started with explicitly.
+    try entry.ensureHome(&env, "");
+    try std.testing.expectEqualStrings("/var/mobile/Containers/Data/Application/aa", env.get("HOME").?);
+
+    // The kernel's secret store reads the process's environment, not this
+    // map: what the app sets reaches that too.
+    const name = "OI_TEST_EXPORTED_DIR";
+    const before: ?[]const u8 = if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+    entry.exportEnv(a, name, "/data/user/0/dev.oi.app");
+    const after = std.c.getenv(name) orelse @as([*:0]const u8, "");
+    try std.testing.expectEqualStrings("/data/user/0/dev.oi.app", std.mem.span(after));
+    // Put back what was there, so other tests see nothing of this one.
+    if (before) |v| entry.exportEnv(a, name, v);
+}
+
+test "a phone has no plugins page and adds MCP servers over HTTP only" {
+    try std.testing.expect(!settings_view.pageShown(true, .plugins));
+    try std.testing.expect(settings_view.pageShown(true, .providers));
+    try std.testing.expect(settings_view.pageShown(true, .mcp));
+    try std.testing.expect(settings_view.pageShown(false, .plugins));
+    try std.testing.expect(!settings_view.stdioOffered(true));
+    try std.testing.expect(settings_view.stdioOffered(false));
+    // Its forms keep one field a line, and name no environment variable.
+    try std.testing.expect(!settings_view.sideBySide(true));
+    try std.testing.expect(settings_view.sideBySide(false));
+    // Whatever the platform, the two agree on what the form starts as.
+    const starts_http = !settings_view.stdioOffered(app_mod.mobile);
+    const st: settings_state.State = .{};
+    try std.testing.expectEqual(starts_http, st.mcp_http);
 }
