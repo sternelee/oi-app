@@ -15,20 +15,20 @@ const util = @import("../util.zig");
 const llm = @import("../llm.zig");
 const media = @import("../media.zig");
 const catalog = @import("../catalog.zig");
-const Kernel = @import("../Kernel.zig");
+const env = @import("env.zig");
 const completions = @import("completions.zig");
 const subscription = @import("../subscription.zig");
 
 const eql = std.mem.eql;
 
-pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, req: llm.Request) Allocator.Error!llm.WireRequest {
+pub fn build(a: Allocator, k: env.WireEnv, m: catalog.Model, cred: llm.Credential, req: llm.Request) Allocator.Error!llm.WireRequest {
     const login = subscription.Kind.of(m.provider);
     var body = try json.object(a, .{
         .model = m.id,
         .stream = true,
         .store = false,
         .instructions = req.system,
-        .max_output_tokens = llm.maxTokens(k, m, req),
+        .max_output_tokens = k.maxTokens(m, req),
         .input = try input(a, req.messages, m),
         .parallel_tool_calls = true,
     });
@@ -52,7 +52,7 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
     if (m.reasoning) {
         // Grok models pick their own reasoning depth: effort goes only to models that list levels
         if (login != .grok or m.efforts.len > 0) {
-            const effort = m.effort(req.effortOf(k));
+            const effort = m.effort(req.effortOfConfig(k.cfg));
             try body.object.put(a, "reasoning", try json.object(a, .{
                 .effort = if (effort.len > 0) @as(?[]const u8, effort) else null,
                 .summary = "auto",
@@ -61,7 +61,7 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
         try body.object.put(a, "include", try json.from(a, @as([]const []const u8, &.{"reasoning.encrypted_content"})));
     }
     // fast mode (what Codex calls `service_tier = "fast"`)
-    if (req.fastOf(k) and m.fastMode() == .service_tier) try body.object.put(a, "service_tier", .{ .string = m.fastTier() });
+    if (req.fastOfConfig(k.cfg) and m.fastMode() == .service_tier) try body.object.put(a, "service_tier", .{ .string = m.fastTier() });
     var w: llm.WireRequest = .{
         .url = try std.fmt.allocPrint(a, "{s}/responses", .{m.base_url}),
         .body = try json.stringify(a, body),

@@ -9,9 +9,7 @@ const json = @import("../json.zig");
 const llm = @import("../llm.zig");
 const catalog = @import("../catalog.zig");
 const config = @import("../config.zig");
-const Kernel = @import("../Kernel.zig");
-const Store = @import("../Store.zig");
-const agent = @import("../agent.zig");
+const env = @import("env.zig");
 const anthropic = @import("anthropic.zig");
 const responses = @import("responses.zig");
 const completions = @import("completions.zig");
@@ -85,7 +83,7 @@ test "catalog user providers" {
     defer arena.deinit();
     const a = arena.allocator();
     var cat = try testCatalog(a);
-    var diag: Kernel.Diagnostic = .{};
+    var diag: config.Diagnostic = .{};
     const cfg = try json.parse(a,
         \\{"vllm": {"api":"openai-completions","base_url":"http://gpu:8000/v1/","api_key":{"env":"VLLM_KEY"},"headers":{"X-Team":"a"},
         \\  "models":{"qwen":{"context":262144,"max_output":32768,"reasoning":true,"cost":{"input":0.5,"output":1},"fast":{"tier":"priority","factor":1.5}}}}}
@@ -254,30 +252,40 @@ test "gemini conversion" {
 
 // ---- request building with a kernel ---------------------------------------------
 
-const TestKernel = struct {
+/// The read-only kernel facts a wire adapter may see: no Store, no Turn, no
+/// dispatch. Built directly, so this suite proves the adapters work without
+/// a kernel at all.
+const TestEnv = struct {
     threaded: std.Io.Threaded,
     env: std.process.Environ.Map,
-    k: *Kernel,
+    arena: std.heap.ArenaAllocator,
+    cfg: config.Config,
+    catalog: catalog.Catalog,
+    wire: env.WireEnv,
 
-    fn open(t: *TestKernel) !void {
+    fn open(t: *TestEnv) !void {
         t.threaded = .init(testing.allocator, .{});
         t.env = .init(testing.allocator);
-        var diag: Kernel.Diagnostic = .{};
-        t.k = Kernel.open(testing.allocator, t.threaded.io(), &t.env, .{
-            .cwd = "/tmp",
-            .data_dir = "/tmp",
-            .db_path = ":memory:",
-            .no_plugins = true,
-        }, &diag) catch |e| {
-            std.debug.print("kernel open: {s}\n", .{diag.message()});
-            return e;
-        };
+        t.arena = .init(testing.allocator);
+        const ar = t.arena.allocator();
+        t.cfg = try config.defaults(ar, t.threaded.io(), &t.env);
+        t.catalog = .{};
+        t.catalog.init(ar);
+        t.wire = .{ .cfg = &t.cfg, .catalog = &t.catalog };
     }
 
-    fn close(t: *TestKernel) void {
-        t.k.close();
+    fn close(t: *TestEnv) void {
+        t.arena.deinit();
         t.env.deinit();
         t.threaded.deinit();
+    }
+
+    fn model(t: *TestEnv, ref: []const u8) Model {
+        return t.catalog.resolve(ref).?;
+    }
+
+    fn a(t: *TestEnv) Allocator {
+        return t.arena.allocator();
     }
 };
 
@@ -302,52 +310,51 @@ fn headerValue(w: llm.WireRequest, name: []const u8) []const u8 {
     return "";
 }
 
-fn buildBody(comptime A: type, a: Allocator, k: *Kernel, m: Model, req: llm.Request) !struct { json.Value, llm.WireRequest } {
+fn buildBody(comptime A: type, a: Allocator, k: env.WireEnv, m: Model, req: llm.Request) !struct { json.Value, llm.WireRequest } {
     const w = try A.build(a, k, m, .{ .value = "x" }, req);
     return .{ try json.parse(a, w.body), w };
 }
 
 test "anthropic breakpoints" {
-    var t: TestKernel = undefined;
+    var t: TestEnv = undefined;
     try t.open();
     defer t.close();
-    const k = t.k;
+    const k = &t.cfg;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const m = k.catalog.resolve("anthropic/claude-opus-5-5").?;
+    const m = t.model("anthropic/claude-opus-5-5");
     const req: llm.Request = .{ .system = "S", .messages = try withAddition(a), .tools = try twoTools(a) };
 
-    const v, _ = try buildBody(anthropic, a, k, m, req);
+    const v, _ = try buildBody(anthropic, a, t.wire, m, req);
     const sc = json.get(json.arr(v, "system")[0], "cache_control").?;
     try expectStr("ephemeral", json.str(sc, "type"));
     try testing.expect(json.get(sc, "ttl") == null);
     try expectStr("ephemeral", json.str(json.get(v, "cache_control").?, "type"));
 
-    k.cfg.prompt_cache = .@"1h"; // both markers carry the same TTL (ordering rule)
-    const v1, _ = try buildBody(anthropic, a, k, m, req);
+    k.prompt_cache = .@"1h"; // both markers carry the same TTL (ordering rule)
+    const v1, _ = try buildBody(anthropic, a, t.wire, m, req);
     try expectStr("1h", json.str(json.get(json.arr(v1, "system")[0], "cache_control").?, "ttl"));
     try expectStr("1h", json.str(json.get(v1, "cache_control").?, "ttl"));
 
-    k.cfg.prompt_cache = .off;
-    const v2, _ = try buildBody(anthropic, a, k, m, req);
+    k.prompt_cache = .off;
+    const v2, _ = try buildBody(anthropic, a, t.wire, m, req);
     try testing.expect(json.get(v2, "cache_control") == null);
     try testing.expect(json.get(json.arr(v2, "system")[0], "cache_control") == null);
 }
 
 test "inline tool additions" {
-    var t: TestKernel = undefined;
+    var t: TestEnv = undefined;
     try t.open();
     defer t.close();
-    const k = t.k;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const req: llm.Request = .{ .system = "S", .messages = try withAddition(a), .tools = try twoTools(a) };
 
     // supported model: tools[] frozen, activation rendered in place
-    const m = k.catalog.resolve("anthropic/claude-opus-5-5").?;
-    const v, const w = try buildBody(anthropic, a, k, m, req);
+    const m = t.model("anthropic/claude-opus-5-5");
+    const v, const w = try buildBody(anthropic, a, t.wire, m, req);
     const tools = json.arr(v, "tools");
     try testing.expectEqual(@as(usize, 1), tools.len);
     try expectStr("read", json.str(tools[0], "name"));
@@ -364,42 +371,16 @@ test "inline tool additions" {
 
     // other Anthropic-format endpoints: full tool list, no system message
     const z: Model = .{ .provider = "opencode", .id = "claude-opus-5-5", .api = .anthropic_messages, .base_url = "https://x/v1", .reasoning = true };
-    const v2, const w2 = try buildBody(anthropic, a, k, z, req);
+    const v2, const w2 = try buildBody(anthropic, a, t.wire, z, req);
     try testing.expectEqual(@as(usize, 2), json.arr(v2, "tools").len);
     try testing.expectEqual(@as(usize, 3), json.arr(v2, "messages").len);
     for (w2.headers.items) |h| try testing.expect(std.mem.find(u8, h.value, anthropic.inline_tools_beta) == null);
 }
 
-fn ev(kind: []const u8, payload: []const u8) Store.Event {
-    return .{ .id = kind, .session_id = "s", .kind = kind, .payload = payload };
-}
-
-test "additions placement" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const path = [_]Store.Event{
-        ev("user", "{\"text\":\"hi\"}"),
-        ev("assistant", "{\"src\":\"anthropic-messages|anthropic/claude-opus-5-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"tool_search\",\"input\":{}}]}"),
-        ev("tools_activated", "{\"names\":[\"word_count\"]}"), // recorded mid-dispatch
-        ev("tool_result", "{\"tool_use_id\":\"t1\",\"content\":\"found\"}"),
-        ev("assistant", "{\"src\":\"anthropic-messages|anthropic/claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}"),
-    };
-    const msgs = json.items(try agent.buildMessages(a, &path));
-    try expectStr("user,assistant,user,system,assistant", try types(a, msgs, "role", "role"));
-
-    // trailing additions stay last even when user content follows
-    const tail = path[0..4].* ++ [_]Store.Event{ev("user", "{\"text\":\"summarize\"}")};
-    const t2 = json.items(try agent.buildMessages(a, &tail));
-    try expectStr("user,assistant,user,system", try types(a, t2, "role", "role"));
-    try testing.expectEqual(@as(usize, 2), json.arr(t2[2], "content").len); // tool_result + summarize text merged
-}
-
 test "completions cache hints" {
-    var t: TestKernel = undefined;
+    var t: TestEnv = undefined;
     try t.open();
     defer t.close();
-    const k = t.k;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -408,34 +389,33 @@ test "completions cache hints" {
     ), .tools = json.emptyArray(a) };
 
     const or_: Model = .{ .provider = "openrouter", .id = "anthropic/claude-opus-5-5", .api = .openai_completions, .base_url = "https://openrouter.ai/api/v1" };
-    const v, const w = try buildBody(completions, a, k, or_, req);
+    const v, const w = try buildBody(completions, a, t.wire, or_, req);
     const ms = json.arr(v, "messages");
     try testing.expect(json.get(json.arr(ms[0], "content")[0], "cache_control") != null);
     try testing.expect(json.get(json.arr(ms[1], "content")[0], "cache_control") != null);
     try expectStr("s_session", headerValue(w, "x-session-id"));
 
     const other: Model = .{ .provider = "openrouter", .id = "qwen/qwen3", .api = .openai_completions, .base_url = "https://openrouter.ai/api/v1" };
-    const v2, _ = try buildBody(completions, a, k, other, req);
+    const v2, _ = try buildBody(completions, a, t.wire, other, req);
     try expectStr("S", json.str(json.arr(v2, "messages")[0], "content")); // untouched
 
     const oa: Model = .{ .provider = "openai", .id = "gpt-x", .api = .openai_completions, .base_url = "https://api.openai.com/v1" };
-    const v3, _ = try buildBody(completions, a, k, oa, req);
+    const v3, _ = try buildBody(completions, a, t.wire, oa, req);
     try expectStr("s_session", json.str(v3, "prompt_cache_key"));
     try testing.expect(json.get(v3, "max_completion_tokens") != null);
     try testing.expect(json.get(v3, "store") != null);
 
     const ro: Model = .{ .provider = "openai", .id = "gpt-x", .api = .openai_responses, .base_url = "https://api.openai.com/v1", .reasoning = true };
-    const v4, _ = try buildBody(responses, a, k, ro, req);
+    const v4, _ = try buildBody(responses, a, t.wire, ro, req);
     try expectStr("s_session", json.str(v4, "prompt_cache_key"));
     try testing.expect(json.get(v4, "prompt_cache_retention") == null);
     try expectStr("reasoning.encrypted_content", json.asStr(json.arr(v4, "include")[0]).?);
 }
 
 test "opencode session header" {
-    var t: TestKernel = undefined;
+    var t: TestEnv = undefined;
     try t.open();
     defer t.close();
-    const k = t.k;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -447,46 +427,45 @@ test "opencode session header" {
     // session id wins over the calling (sub)agent's own
     const go = "https://opencode.ai/inference/go";
     const m: Model = .{ .provider = "opencode", .id = "x", .api = .openai_completions, .base_url = go ++ "/openai/v1" };
-    const bc, const wc = try buildBody(completions, a, k, m, req);
+    const bc, const wc = try buildBody(completions, a, t.wire, m, req);
     _ = bc;
     try expectStr("ses_root", headerValue(wc, "x-opencode-session"));
     const mr: Model = .{ .provider = "opencode", .id = "x", .api = .openai_responses, .base_url = go ++ "/openai/v1" };
-    const br, const wr = try buildBody(responses, a, k, mr, req);
+    const br, const wr = try buildBody(responses, a, t.wire, mr, req);
     _ = br;
     try expectStr("ses_root", headerValue(wr, "x-opencode-session"));
     const ma: Model = .{ .provider = "opencode", .id = "x", .api = .anthropic_messages, .base_url = go ++ "/anthropic/v1" };
-    const ba, const wa = try buildBody(anthropic, a, k, ma, req);
+    const ba, const wa = try buildBody(anthropic, a, t.wire, ma, req);
     _ = ba;
     try expectStr("ses_root", headerValue(wa, "x-opencode-session"));
     const mg: Model = .{ .provider = "opencode", .id = "x", .api = .google_generative, .base_url = go ++ "/google/v1beta" };
-    const bg, const wg = try buildBody(gemini, a, k, mg, req);
+    const bg, const wg = try buildBody(gemini, a, t.wire, mg, req);
     _ = bg;
     try expectStr("ses_root", headerValue(wg, "x-opencode-session"));
 
     // title and review calls carry only the session, and Zen takes it too
     const titled: llm.Request = .{ .session_id = "ses_title", .system = "S", .messages = req.messages, .tools = json.emptyArray(a) };
     const zen: Model = .{ .provider = "opencode", .id = "x", .api = .openai_completions, .base_url = "https://opencode.ai/inference/openai/v1" };
-    const bz, const wz = try buildBody(completions, a, k, zen, titled);
+    const bz, const wz = try buildBody(completions, a, t.wire, zen, titled);
     _ = bz;
     try expectStr("ses_title", headerValue(wz, "x-opencode-session"));
 
     // other providers keep their request untouched
-    const bo, const wo = try buildBody(completions, a, k, .{ .provider = "openai", .id = "gpt-x", .api = .openai_completions, .base_url = "https://api.openai.com/v1" }, req);
+    const bo, const wo = try buildBody(completions, a, t.wire, .{ .provider = "openai", .id = "gpt-x", .api = .openai_completions, .base_url = "https://api.openai.com/v1" }, req);
     _ = bo;
     try expectStr("", headerValue(wo, "x-opencode-session"));
 }
 
 test "gemini request shape" {
-    var t: TestKernel = undefined;
+    var t: TestEnv = undefined;
     try t.open();
     defer t.close();
-    const k = t.k;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const req: llm.Request = .{ .system = "S", .messages = try history(a, GEMI), .tools = try twoTools(a) };
-    const m = k.catalog.resolve("google/gemini-pro-latest").?;
-    const v, const w = try buildBody(gemini, a, k, m, req);
+    const m = t.model("google/gemini-pro-latest");
+    const v, const w = try buildBody(gemini, a, t.wire, m, req);
     try testing.expect(std.mem.endsWith(u8, w.url, "/models/gemini-pro-latest:streamGenerateContent?alt=sse"));
     try expectStr("x", headerValue(w, "x-goog-api-key"));
     const gen = json.get(v, "generationConfig").?;
@@ -625,10 +604,9 @@ test "gemini stream" {
 }
 
 test "fast mode" {
-    var t: TestKernel = undefined;
+    var t: TestEnv = undefined;
     try t.open();
     defer t.close();
-    const k = t.k;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -636,30 +614,30 @@ test "fast mode" {
     const req: llm.Request = .{ .system = "S", .messages = msgs, .tools = json.emptyArray(a), .fast = true };
 
     // Claude Opus 5.5 on the Claude API: speed fast; other Claude models would 400
-    const opus = k.catalog.resolve("anthropic/claude-opus-5-5").?;
+    const opus = t.model("anthropic/claude-opus-5-5");
     try testing.expectEqual(catalog.FastMode.speed, opus.fastMode());
-    const v, _ = try buildBody(anthropic, a, k, opus, req);
+    const v, _ = try buildBody(anthropic, a, t.wire, opus, req);
     try expectStr("fast", json.str(v, "speed"));
-    const sonnet = k.catalog.resolve("anthropic/claude-sonnet-5-5").?;
-    const v2, _ = try buildBody(anthropic, a, k, sonnet, req);
+    const sonnet = t.model("anthropic/claude-sonnet-5-5");
+    const v2, _ = try buildBody(anthropic, a, t.wire, sonnet, req);
     try testing.expect(json.get(v2, "speed") == null);
     // off unless asked
     var off = req;
     off.fast = false;
-    const v3, _ = try buildBody(anthropic, a, k, opus, off);
+    const v3, _ = try buildBody(anthropic, a, t.wire, opus, off);
     try testing.expect(json.get(v3, "speed") == null);
     // OpenCode Zen serves it too, over the Messages API (the catalog says so)
-    const zen = k.catalog.resolve("opencode/claude-opus-5-5").?;
+    const zen = t.model("opencode/claude-opus-5-5");
     try testing.expectEqual(catalog.FastMode.speed, zen.fastMode());
 
     // OpenAI: the priority tier, on the Responses API and the ChatGPT subscription
-    const gpt = k.catalog.resolve("openai/gpt-6.2-sol").?;
+    const gpt = t.model("openai/gpt-6.2-sol");
     try testing.expectEqual(catalog.FastMode.service_tier, gpt.fastMode());
-    const v4, _ = try buildBody(responses, a, k, gpt, req);
+    const v4, _ = try buildBody(responses, a, t.wire, gpt, req);
     try expectStr("priority", json.str(v4, "service_tier"));
-    const codex = k.catalog.resolve("codex/gpt-6.2-sol").?;
+    const codex = t.model("codex/gpt-6.2-sol");
     try testing.expectEqual(catalog.FastMode.service_tier, codex.fastMode());
-    try testing.expectEqual(catalog.FastMode.none, k.catalog.resolve("deepseek/deepseek-v4-pro").?.fastMode());
+    try testing.expectEqual(catalog.FastMode.none, t.model("deepseek/deepseek-v4-pro").fastMode());
 }
 
 test "fast mode in streams" {
@@ -684,15 +662,14 @@ test "fast mode in streams" {
 }
 
 test "fast mode through gateways" {
-    var t: TestKernel = undefined;
+    var t: TestEnv = undefined;
     try t.open();
     defer t.close();
-    const k = t.k;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     // oi's catalog: each model's fast tier on that provider
-    try k.catalog.merge(a, try json.parse(a,
+    try t.catalog.merge(a, try json.parse(a,
         \\{"vercel": {"name":"Vercel AI Gateway","api":"openai-completions","base_url":"https://ai-gateway.vercel.sh/v1","env":["AI_GATEWAY_API_KEY"],"models":{
         \\   "google/gemini-4-neon":{"name":"Gemini 4 Neon","fast":{"tier":"priority","factor":1.8}},
         \\   "anthropic/claude-opus-5.5":{"name":"Claude Opus 5.5"}}},
@@ -700,27 +677,27 @@ test "fast mode through gateways" {
     ));
     const FM = catalog.FastMode;
     // Vercel AI Gateway: usable at all (one OpenAI-compatible API) ...
-    const neon = k.catalog.resolve("vercel/google/gemini-4-neon").?;
+    const neon = t.model("vercel/google/gemini-4-neon");
     try testing.expectEqual(catalog.WireApi.openai_completions, neon.api);
     try expectStr("https://ai-gateway.vercel.sh/v1", neon.base_url);
     // ... with the tier in providerOptions, where the catalog says it has one
     try testing.expectEqual(FM.gateway, neon.fastMode());
     try testing.expectEqual(@as(f64, 1.8), neon.fast_factor);
-    try testing.expectEqual(FM.none, k.catalog.resolve("vercel/anthropic/claude-opus-5.5").?.fastMode());
+    try testing.expectEqual(FM.none, t.model("vercel/anthropic/claude-opus-5.5").fastMode());
     // OpenRouter: no tiers listed there
-    try testing.expectEqual(FM.none, k.catalog.resolve("openrouter/anthropic/claude-opus-5.5").?.fastMode());
+    try testing.expectEqual(FM.none, t.model("openrouter/anthropic/claude-opus-5.5").fastMode());
     // OpenCode Zen serves Claude's fast tier over the Messages API
-    const zen = k.catalog.resolve("opencode/claude-opus-5-5").?;
+    const zen = t.model("opencode/claude-opus-5-5");
     try testing.expectEqual(FM.speed, zen.fastMode());
 
     const msgs = try json.parse(a, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]");
     const req: llm.Request = .{ .system = "S", .messages = msgs, .tools = json.emptyArray(a), .fast = true };
-    const b1, _ = try buildBody(completions, a, k, neon, req);
+    const b1, _ = try buildBody(completions, a, t.wire, neon, req);
     try expectStr("priority", json.str(json.get(json.get(b1, "providerOptions").?, "gateway").?, "serviceTier"));
     try testing.expect(json.get(b1, "service_tier") == null);
-    const b2, _ = try buildBody(anthropic, a, k, zen, req);
+    const b2, _ = try buildBody(anthropic, a, t.wire, zen, req);
     try expectStr("fast", json.str(b2, "speed"));
-    const b3, _ = try buildBody(completions, a, k, k.catalog.resolve("openrouter/anthropic/claude-opus-5.5").?, req);
+    const b3, _ = try buildBody(completions, a, t.wire, t.model("openrouter/anthropic/claude-opus-5.5"), req);
     try testing.expect(json.get(b3, "service_tier") == null and json.get(b3, "providerOptions") == null);
 
     // what actually ran

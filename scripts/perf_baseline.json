@@ -1,0 +1,11 @@
+{
+  "note": "medians in ms; written by scripts/check_perf.py on a passing run",
+  "platform": "Darwin",
+  "mode": "fast",
+  "commands": {
+    "version": 3.11,
+    "help": 3.11,
+    "sessions": 4.0,
+    "print": 4.92
+  }
+}

@@ -10,6 +10,7 @@ const util = @import("util.zig");
 const sse = @import("sse.zig");
 const Kernel = @import("Kernel.zig");
 const catalog = @import("catalog.zig");
+const config = @import("config.zig");
 const secrets = @import("secrets.zig");
 const transport = @import("transport.zig");
 const replay = @import("replay.zig");
@@ -57,11 +58,21 @@ pub const Request = struct {
     }
 
     pub fn effortOf(r: Request, k: *const Kernel) []const u8 {
-        return if (r.effort.len > 0) r.effort else k.cfg.effort;
+        return r.effortOfConfig(&k.cfg);
+    }
+
+    /// The same rule without a kernel, for the wire adapters.
+    pub fn effortOfConfig(r: Request, cfg: *const config.Config) []const u8 {
+        return if (r.effort.len > 0) r.effort else cfg.effort;
     }
 
     pub fn fastOf(r: Request, k: *const Kernel) bool {
-        return r.fast orelse k.cfg.fast;
+        return r.fastOfConfig(&k.cfg);
+    }
+
+    /// The same rule without a kernel, for the wire adapters.
+    pub fn fastOfConfig(r: Request, cfg: *const config.Config) bool {
+        return r.fast orelse cfg.fast;
     }
 
     pub fn cancelOf(r: Request, k: *const Kernel) *const Scope.Cancel {
@@ -251,8 +262,8 @@ fn Adapter(comptime api: catalog.WireApi) type {
 /// record request bodies in a real wire format).
 pub fn buildRequest(a: Allocator, k: *Kernel, m: catalog.Model, cred: Credential, req: Request) Allocator.Error!WireRequest {
     return switch (m.api) {
-        .unsupported => anthropic.build(a, k, m, cred, req),
-        inline else => |api| Adapter(api).build(a, k, m, cred, req),
+        .unsupported => anthropic.build(a, .init(k), m, cred, req),
+        inline else => |api| Adapter(api).build(a, .init(k), m, cred, req),
     };
 }
 
@@ -327,10 +338,15 @@ pub const default_max_tokens: u32 = 64000;
 /// when that is 0, the model's own max_output with a 64000 fallback), clamped
 /// to the model's own limit when known.
 pub fn outputLimit(k: *const Kernel, m: catalog.Model, requested: u32) u32 {
+    return outputLimitFromConfig(&k.cfg, m, requested);
+}
+
+/// The same rule without a kernel, for the wire adapters.
+pub fn outputLimitFromConfig(cfg: *const config.Config, m: catalog.Model, requested: u32) u32 {
     var n = if (requested > 0)
         requested
-    else if (k.cfg.max_tokens > 0)
-        k.cfg.max_tokens
+    else if (cfg.max_tokens > 0)
+        cfg.max_tokens
     else if (m.max_output > 0)
         m.max_output
     else
@@ -344,7 +360,13 @@ pub fn outputLimit(k: *const Kernel, m: catalog.Model, requested: u32) u32 {
 /// request whose input plus max_tokens exceeds the window), but never
 /// below a useful size: past that point compaction has to make room.
 pub fn maxTokens(k: *const Kernel, m: catalog.Model, req: Request) u32 {
-    var n = outputLimit(k, m, req.max_tokens);
+    return maxTokensFromConfig(&k.cfg, m, req);
+}
+
+/// The same rule without a kernel, for the wire adapters (which see only a
+/// `wire.env.WireEnv`).
+pub fn maxTokensFromConfig(cfg: *const config.Config, m: catalog.Model, req: Request) u32 {
+    var n = outputLimitFromConfig(cfg, m, req.max_tokens);
     if (m.context_window > 0 and req.input_estimate > 0) {
         const room = @as(i64, m.context_window) - req.input_estimate - 2048;
         if (room >= 4096 and room < n) n = @intCast(room);
@@ -526,7 +548,7 @@ fn Op(comptime A: type) type {
         }
 
         fn wire(k: *Kernel, a: Allocator, m: catalog.Model, cred: Credential, req: Request) Allocator.Error!WireRequest {
-            var wreq = try A.build(a, k, m, cred, req);
+            var wreq = try A.build(a, .init(k), m, cred, req);
             if (k.catalog.get(m.provider)) |p| {
                 var it = p.headers.iterator();
                 while (it.next()) |h| try wreq.header(a, h.key_ptr.*, h.value_ptr.*);
@@ -793,7 +815,7 @@ pub const Mock = struct {
         last_delay_ms = 0;
         var res: Result = .{ .model = "mock", .content = json.emptyArray(a) };
         // recorded in Anthropic wire format so tests can assert on request shape
-        const body = (anthropic.build(a, k, req.modelOf(k), .{ .value = "mock" }, req) catch return .{ .err = "out of memory" }).body;
+        const body = (anthropic.build(a, .init(k), req.modelOf(k), .{ .value = "mock" }, req) catch return .{ .err = "out of memory" }).body;
         res.request_bytes = body.len;
         if (m.record.len > 0) appendLine(k.io, m.record, body);
         res.tokens_in = util.approxTokens(body.len);

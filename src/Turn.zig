@@ -40,6 +40,7 @@ const hooks = @import("hooks.zig");
 const expand = @import("expand.zig");
 const title = @import("title.zig");
 const context = @import("context.zig");
+const harness = @import("harness.zig");
 const config = @import("config.zig");
 const gate = @import("gate.zig");
 const TurnResult = agent.TurnResult;
@@ -83,21 +84,18 @@ stop_continues: u8 = 0,
 estimate: i64 = 0,
 /// How the compaction in flight asks for its summary.
 compact_mode: agent.CompactMode = .cached,
-/// Context-overflow recoveries this turn (each compacts, then retries).
-overflows: u8 = 0,
+/// Recovery counters (overflows, cutoffs, empty-response nudges). The
+/// decisions that read them live in `harness.zig`.
+rec: harness.Recovery = .{},
 /// Size of the request the provider last rejected as too long (tokens,
 /// from its bytes; 0 = none): a condensed summary request stays below it.
 rejected_tokens: i64 = 0,
-/// Responses in a row cut off by the output limit.
-cutoffs: u8 = 0,
 /// The output limit for the rest of the turn (0 = the configured one):
 /// raised to the model's own after a response was cut off.
 max_tokens: u32 = 0,
 /// Reasoning effort for the rest of the turn ("" = the scope's): lowered
 /// after a response spent its whole output on reasoning.
 effort: []const u8 = "",
-/// An empty response already got a nudge this turn.
-nudged_empty: bool = false,
 /// A note for the model, recorded after this step's tool results.
 note: []const u8 = "",
 /// Calls that failed this turn, by hash of tool name and input: how many
@@ -114,12 +112,8 @@ warned_budget: bool = false,
 /// slot (the starting loop picks up what it unblocked).
 dispatching: bool = false,
 
-/// Responses cut off by the output limit, in a row, before the turn stops.
-pub const max_cutoffs = 3;
-/// An identical call (same tool, same input) that failed this many times
-/// this turn gets a warning with its result; at `repeat_stop` the turn stops.
-pub const repeat_warn = 2;
-pub const repeat_stop = 4;
+/// The thresholds this turn runs under. Defined once in `harness.zig`.
+pub const limits: harness.Limits = harness.limits;
 
 pub const Options = struct {
     /// A new user message; null continues from the session head (after a
@@ -441,7 +435,7 @@ fn compacted(t: *Turn, k: *Kernel, _: Kernel.Result) void {
     }
     t.total.addUsage(usageOf(res));
     // after an overflow keep as little as possible verbatim
-    const budget: i64 = if (t.overflows > 0) 0 else context.keepBudget(context.limit(k, s.model), t.estimate);
+    const budget: i64 = if (t.rec.overflows > 0) 0 else context.keepBudget(context.limit(k, s.model), t.estimate);
     _ = agent.recordCompaction(k, a, s, t.path, summary.?, res, t.estimate, t.compact_mode, budget) catch |e| {
         const why = if (e == error.OutOfMemory) "out of memory" else k.store.errmsg();
         k.noticeFor(s, "compaction failed: {s}", .{why});
@@ -522,9 +516,8 @@ fn modelDone(t: *Turn, k: *Kernel, _: Kernel.Result) void {
     if (res.err.len > 0) {
         if (std.mem.eql(u8, res.err, "cancelled") or s.cancel.requested()) return t.finish("cancelled", "");
         // the provider counted more tokens than the window holds: make
-        // room and send the step again (twice at most)
-        if (res.overflow and t.overflows < 2) {
-            t.overflows += 1;
+        // room and send the step again, while the retry budget lasts
+        if (harness.onFailure(&t.rec, if (res.overflow) .overflow else .other, limits) == .compact_and_retry and harness.takeOverflowRetry(&t.rec, limits)) {
             t.rejected_tokens = context.tokensOf(res.request_bytes);
             k.noticeFor(s, "the request did not fit the model's context window ({s}); compacting and retrying", .{util.firstLine(res.err, 200)});
             t.res = .{};
@@ -555,23 +548,24 @@ fn modelDone(t: *Turn, k: *Kernel, _: Kernel.Result) void {
     const uses = agent.toolUses(a, agent.effectiveContent(a, res.content) catch res.content) catch return t.finish("error", "out of memory");
     const cut_off = std.mem.eql(u8, res.stop_reason, "max_tokens");
     if (cut_off) {
-        t.cutoffs += 1;
+        _ = harness.takeCutoff(&t.rec);
         t.outputCut(res, uses.len > 0);
-    } else t.cutoffs = 0;
+    } else harness.clearCutoffs(&t.rec);
     // after the step budget ran out, the report is the last step
     if (uses.len == 0) {
         if (t.wrap_up) return t.finish(t.wrap_reason, "");
-        if (cut_off) {
-            if (t.cutoffs >= max_cutoffs or t.step + 1 >= t.max_steps) return t.finish("max_tokens", "");
-            t.flushNote();
-            return t.nextStep();
-        }
-        if (std.mem.eql(u8, res.stop_reason, "end_turn") and !hasText(res.content) and !t.nudged_empty and t.step + 1 < t.max_steps) {
-            // an empty answer is almost always a slip: ask once for more
-            t.nudged_empty = true;
-            k.noticeFor(s, "the model returned an empty response; asking it to continue", .{});
-            t.addNote("Your last response was empty. Continue with the task, or give your final answer.");
-            return t.nextStep();
+        switch (harness.onResponse(&t.rec, cut_off, false, hasText(res.content), t.step, t.max_steps, limits)) {
+            .stop => if (cut_off) return t.finish("max_tokens", ""),
+            .continue_cutoff => {
+                t.flushNote();
+                return t.nextStep();
+            },
+            .nudge_empty => if (std.mem.eql(u8, res.stop_reason, "end_turn") and harness.takeNudge(&t.rec, limits)) {
+                k.noticeFor(s, "the model returned an empty response; asking it to continue", .{});
+                t.addNote("Your last response was empty. Continue with the task, or give your final answer.");
+                return t.nextStep();
+            },
+            else => {},
         }
         if (std.mem.eql(u8, res.stop_reason, "end_turn") and hooks.any(k, .stop) and t.stop_continues < hooks.max_stop_continues and t.step + 1 < t.max_steps) {
             return t.stopHooks(res);
@@ -628,7 +622,7 @@ fn outputCut(t: *Turn, res: llm.Result, had_calls: bool) void {
         };
     }
     k.noticeFor(s, "the response hit the output limit ({d} tokens){s}", .{
-        before, if (t.cutoffs >= max_cutoffs) "; stopping" else "; asking the model to continue",
+        before, if (t.rec.cutoffs >= limits.max_cutoffs) "; stopping" else "; asking the model to continue",
     });
 }
 
@@ -810,7 +804,7 @@ fn toolsDone(t: *Turn) void {
         var content = json.str(v, "content");
         if (sl.ran) {
             const n = t.countFailure(a, sl.name, sl.input, is_error);
-            if (n >= repeat_warn) {
+            if (harness.onRepeat(n, limits) != .none) {
                 content = std.fmt.allocPrint(a, "{s}\n\n[oi] This exact call (same tool, same input) has now failed {d} times this turn. Do not run it again unchanged: read the error, check your assumptions, and change approach.", .{ content, n }) catch content;
             }
             stuck = @max(stuck, n);
@@ -832,8 +826,8 @@ fn toolsDone(t: *Turn) void {
     t.flushNote();
     if (s.cancel.requested()) return t.finish("cancelled", "");
     if (t.wrap_up) return t.finish(t.wrap_reason, "");
-    if (t.cutoffs >= max_cutoffs) return t.finish("max_tokens", "");
-    if (stuck >= repeat_stop) {
+    if (t.rec.cutoffs >= limits.max_cutoffs) return t.finish("max_tokens", "");
+    if (harness.onRepeat(stuck, limits) == .stop) {
         k.noticeFor(s, "the same tool call failed {d} times this turn; stopping", .{stuck});
         if (s.isRoot()) return t.finish("stuck", "the same tool call kept failing unchanged");
         // a sub-agent still reports what it found

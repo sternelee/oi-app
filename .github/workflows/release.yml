@@ -51,8 +51,11 @@ jobs:
       - name: Install test dependencies
         run: sudo apt-get update && sudo apt-get install -y sqlite3
 
-      - name: Unit tests
+      - name: Unit tests and architecture guard
         run: zig build test
+
+      - name: Latency budgets
+        run: zig build perf -Doptimize=fast
 
       - name: End-to-end tests
         run: zig build e2e -Doptimize=fast

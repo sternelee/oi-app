@@ -49,6 +49,7 @@ pub const commands = @import("commands.zig");
 pub const skills = @import("skills.zig");
 pub const expand = @import("expand.zig");
 pub const frontmatter = @import("frontmatter.zig");
+pub const harness = @import("harness.zig");
 
 pub const version = @import("build_options").version;
 

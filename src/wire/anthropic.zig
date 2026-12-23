@@ -12,7 +12,7 @@ const json = @import("../json.zig");
 const llm = @import("../llm.zig");
 const media = @import("../media.zig");
 const catalog = @import("../catalog.zig");
-const Kernel = @import("../Kernel.zig");
+const env = @import("env.zig");
 const config = @import("../config.zig");
 
 pub const api_version = "2026-10-21";
@@ -48,12 +48,12 @@ fn tool(a: Allocator, t: json.Value) Allocator.Error!json.Value {
     return tt;
 }
 
-pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, req: llm.Request) Allocator.Error!llm.WireRequest {
+pub fn build(a: Allocator, k: env.WireEnv, m: catalog.Model, cred: llm.Credential, req: llm.Request) Allocator.Error!llm.WireRequest {
     const caching = k.cfg.prompt_cache != .off;
     const inline_tools = supportsInlineTools(m);
     var body = try json.object(a, .{
         .model = m.id,
-        .max_tokens = llm.maxTokens(k, m, req),
+        .max_tokens = k.maxTokens(m, req),
         .stream = true,
     });
     // Explicit breakpoint at the end of the static prefix (tools + system):
@@ -63,7 +63,7 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
     var sys_arr = json.emptyArray(a);
     try json.push(&sys_arr, sys_block);
     try body.object.put(a, "system", sys_arr);
-    const msgs = try messagesWith(a, req.messages, m, req.tools, inline_tools, if (k.mock != null) .all else .none);
+    const msgs = try messagesWith(a, req.messages, m, req.tools, inline_tools, if (k.mock) .all else .none);
     try body.object.put(a, "messages", msgs);
 
     if (json.items(req.tools).len > 0) {
@@ -77,11 +77,11 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
     }
     if (m.reasoning) {
         try body.object.put(a, "thinking", try json.object(a, .{ .type = "adaptive", .display = "summarized" }));
-        const effort = m.effort(req.effortOf(k));
+        const effort = m.effort(req.effortOfConfig(k.cfg));
         if (effort.len > 0) try body.object.put(a, "output_config", try json.object(a, .{ .effort = effort }));
     }
     // fast mode: only where the model has it (anything else is a 400)
-    if (req.fastOf(k) and m.fastMode() == .speed) try body.object.put(a, "speed", .{ .string = "fast" });
+    if (req.fastOfConfig(k.cfg) and m.fastMode() == .speed) try body.object.put(a, "speed", .{ .string = "fast" });
     // Automatic breakpoint for the growing conversation tail.
     if (caching) try body.object.put(a, "cache_control", try cacheMarker(a, k.cfg.prompt_cache));
     var betas: std.ArrayList([]const u8) = .empty;

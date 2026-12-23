@@ -14,13 +14,13 @@ const json = @import("../json.zig");
 const llm = @import("../llm.zig");
 const media = @import("../media.zig");
 const catalog = @import("../catalog.zig");
-const Kernel = @import("../Kernel.zig");
+const env = @import("env.zig");
 
 const eql = std.mem.eql;
 
 pub const skip_signature = "skip_thought_signature_validator";
 
-pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, req: llm.Request) Allocator.Error!llm.WireRequest {
+pub fn build(a: Allocator, k: env.WireEnv, m: catalog.Model, cred: llm.Credential, req: llm.Request) Allocator.Error!llm.WireRequest {
     var body = try json.object(a, .{
         .systemInstruction = .{ .parts = try textParts(a, req.system) },
         .contents = try contents(a, req.messages, m),
@@ -36,12 +36,12 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
         try json.push(&tools, try json.object(a, .{ .functionDeclarations = decls }));
         try body.object.put(a, "tools", tools);
     }
-    var gen = try json.object(a, .{ .maxOutputTokens = llm.maxTokens(k, m, req) });
+    var gen = try json.object(a, .{ .maxOutputTokens = k.maxTokens(m, req) });
     if (m.reasoning) {
         var tc = try json.object(a, .{ .includeThoughts = true });
         if (m.efforts.len > 0) {
             // Gemini 3+: discrete levels (enum names)
-            const effort = m.effort(req.effortOf(k));
+            const effort = m.effort(req.effortOfConfig(k.cfg));
             try tc.object.put(a, "thinkingLevel", .{ .string = try std.ascii.allocUpperString(a, effort) });
         } else {
             try tc.object.put(a, "thinkingBudget", .{ .integer = -1 }); // dynamic (2.5 family)

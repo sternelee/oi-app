@@ -11,7 +11,7 @@ const llm = @import("../llm.zig");
 const media = @import("../media.zig");
 const catalog = @import("../catalog.zig");
 const config = @import("../config.zig");
-const Kernel = @import("../Kernel.zig");
+const env = @import("env.zig");
 const anthropic = @import("anthropic.zig");
 
 const eql = std.mem.eql;
@@ -62,7 +62,7 @@ pub fn compat(m: catalog.Model) Compat {
     return c;
 }
 
-pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, req: llm.Request) Allocator.Error!llm.WireRequest {
+pub fn build(a: Allocator, k: env.WireEnv, m: catalog.Model, cred: llm.Credential, req: llm.Request) Allocator.Error!llm.WireRequest {
     var c = compat(m);
     if (k.catalog.get(m.provider)) |p| if (p.cache_control) {
         c.cache_markers = true;
@@ -76,7 +76,7 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
         .stream = true,
         .stream_options = .{ .include_usage = true },
     });
-    try body.object.put(a, c.max_tokens_field, .{ .integer = llm.maxTokens(k, m, req) });
+    try body.object.put(a, c.max_tokens_field, .{ .integer = k.maxTokens(m, req) });
     if (c.send_store) try body.object.put(a, "store", .{ .bool = false });
 
     var msgs = json.emptyArray(a);
@@ -101,14 +101,14 @@ pub fn build(a: Allocator, k: *Kernel, m: catalog.Model, cred: llm.Credential, r
         }));
         try body.object.put(a, "tools", tools);
     }
-    const effort = m.effort(req.effortOf(k));
+    const effort = m.effort(req.effortOfConfig(k.cfg));
     if (effort.len > 0) switch (c.reasoning) {
         .effort => try body.object.put(a, "reasoning_effort", .{ .string = effort }),
         .openrouter => try body.object.put(a, "reasoning", try json.object(a, .{ .effort = effort })),
         .none => {},
     };
     // fast mode, in each API's own words (the catalog says which tier)
-    if (req.fastOf(k)) switch (m.fastMode()) {
+    if (req.fastOfConfig(k.cfg)) switch (m.fastMode()) {
         .service_tier => try body.object.put(a, "service_tier", .{ .string = m.fastTier() }),
         .gateway => try body.object.put(a, "providerOptions", try json.object(a, .{ .gateway = .{ .serviceTier = m.fastTier() } })),
         .speed, .none => {},

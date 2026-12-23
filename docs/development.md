@@ -8,9 +8,22 @@ oi needs only Zig 0.17.1 (`mise install`). SQLite and quickjs-ng are vendored an
 zig build                       # debug build: zig-out/bin/oi
 zig build -Doptimize=small      # release build
 zig build lib                   # liboi and oi.h
-zig build test                  # unit tests
+zig build test                  # unit tests, plus the architecture guard
+zig build guard                 # architecture boundaries only (fast)
+zig build perf -Doptimize=fast  # latency budgets against a release build
 zig build e2e                   # end-to-end tests (offline, no API key)
 ```
+
+`zig build guard` runs [scripts/check_boundaries.py](scripts/check_boundaries.py), which enforces the invariants that
+[architecture.md](architecture.md) states but the compiler cannot see: `src/harness.zig` imports nothing but `std`
+(its decisions must stay replayable), `src/wire/` adapters never reach `Kernel`, `Store`, `Turn` or `dispatch` (they
+encode a request through `wire/env.zig` instead), and no module imports itself. `zig build test` includes it, so a
+boundary break fails the tests.
+
+`zig build perf` runs [scripts/check_perf.py](scripts/check_perf.py): medians for `--version`, `--help`, `sessions`
+and one real `-p` turn against the mock provider, each with a ceiling, plus a relative check against
+`scripts/perf_baseline.json` that applies only to the same optimize mode and platform. A passing run rewrites the
+baseline, so a regression can never become the new normal.
 
 Cross-compile with `-Dtarget`, such as `x86_64-windows-gnu`, `aarch64-macos` or `aarch64-linux-musl`. `-Dversion=1.2.3` stamps a version.
 

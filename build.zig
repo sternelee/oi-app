@@ -82,6 +82,27 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = oi })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe_mod })).step);
 
+    // zig build guard: the invariants docs/architecture.md promises but the
+    // compiler cannot see (scripts/check_boundaries.py)
+    const guard = b.addSystemCommand(&.{ "python3", "scripts/check_boundaries.py" });
+    guard.has_side_effects = true;
+    b.step("guard", "Check architecture boundaries (pure harness, wire without kernel)").dependOn(&guard.step);
+    // `zig build test` includes it: a boundary break fails the tests
+    test_step.dependOn(&guard.step);
+
+    // zig build perf: latency budgets for the commands a person runs all day.
+    // It needs the release binary, so it depends on the installed artifact
+    // instead of running on every `zig build test` (which stays fast).
+    const perf = b.addSystemCommand(&.{ "python3", "scripts/check_perf.py", "--check" });
+    // measure the artifact this build just produced, wherever it was installed
+    perf.addArg("--binary");
+    perf.addArtifactArg(exe);
+    // the baseline is only comparable against the same optimize mode
+    perf.addArg("--mode");
+    perf.addArg(@tagName(optimize));
+    perf.has_side_effects = true;
+    b.step("perf", "Check latency budgets (scripts/check_perf.py)").dependOn(&perf.step);
+
     // zig build e2e: the offline end-to-end suite against this build (needs
     // python3, curl, sqlite3 and a C compiler for the C ABI check)
     const e2e = b.addSystemCommand(&.{"bash"});

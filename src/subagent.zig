@@ -31,6 +31,7 @@ const Scope = @import("Scope.zig");
 const Turn = @import("Turn.zig");
 const catalog = @import("catalog.zig");
 const replay = @import("replay.zig");
+const harness = @import("harness.zig");
 const Cont = Kernel.Cont;
 const Result = Kernel.Result;
 
@@ -215,6 +216,9 @@ pub const Registry = struct {
     profiles: std.ArrayList(Profile) = .empty,
     children: std.ArrayList(*Child) = .empty,
     running: u32 = 0,
+    /// Messages a person sent while a root session's turn was running, held
+    /// until the turn's next step boundary (keys owned by the map).
+    root_steer: std.StringHashMapUnmanaged(harness.Steering) = .empty,
 
     /// Built-ins, then ~/.config/oi/agents/*.md, then <cwd>/.oi/agents/*.md;
     /// a later profile replaces an earlier one of the same name. Plugin
@@ -367,6 +371,12 @@ pub const Registry = struct {
     }
 
     pub fn deinit(r: *Registry, k: *Kernel) void {
+        var st_it = r.root_steer.iterator();
+        while (st_it.next()) |e| {
+            e.value_ptr.deinit(k.gpa);
+            k.gpa.free(e.key_ptr.*);
+        }
+        r.root_steer.deinit(k.gpa);
         for (r.children.items) |c| c.scope.cancel.set();
         // their turns can no longer settle (the kernel is closing)
         for (r.children.items) |c| c.destroy();
@@ -528,8 +538,8 @@ pub const Child = struct {
         var b4: [32]u8 = undefined;
         const elapsed = if (c.started_ms > 0) util.monoMs(c.k.io) - c.started_ms else 0;
         return std.fmt.allocPrint(a, "[agent {s}{s} · {s} · {d} step{s} · {s} · {s} in ({s} cached) / {s} out · ${d:.2} · id {s}]", .{
-            c.agent,                             if (c.background) " (background)" else "", r.stop_reason,                       r.steps,
-            if (r.steps == 1) "" else "s",       util.humanDuration(&b4, elapsed),          util.humanTokens(&b1, r.tokens_in),  util.humanTokens(&b2, r.cache_read),
+            c.agent,                             if (c.background) " (background)" else "", r.stop_reason,                      r.steps,
+            if (r.steps == 1) "" else "s",       util.humanDuration(&b4, elapsed),          util.humanTokens(&b1, r.tokens_in), util.humanTokens(&b2, r.cache_read),
             util.humanTokens(&b3, r.tokens_out), r.cost_usd,                                c.id,
         });
     }
@@ -719,9 +729,9 @@ fn spawn(k: *Kernel, a: Allocator, sp: Spawn, cont: Cont) error{ OutOfMemory, St
         const ev = (k.store.latestEventOnHeadPath(a, parent.sid, "assistant") catch return error.Store) orelse return error.Store;
         head = ev.id;
         fork_result = try std.fmt.allocPrint(a, "You are now a forked sub-agent ({s}) handling this call. Everything above is shared history; the parent continues without you and sees only your final message, which becomes this call's result. Step budget: {d} steps. Your task:\n\n{s}{s}{s}", .{
-            prof.name,                                                                prof.max_steps,
-            sp.task,
-            if (prof.body.len > 0) "\n\nInstructions for this agent type:\n" else "", prof.body,
+            prof.name, prof.max_steps,
+            sp.task,   if (prof.body.len > 0) "\n\nInstructions for this agent type:\n" else "",
+            prof.body,
         });
     }
     const cwd = if (wt_path.len > 0) wt_path else parent.cwd;
@@ -929,9 +939,60 @@ pub fn beforeStep(k: *Kernel, s: *Scope) void {
             c.steer.clearRetainingCapacity();
         }
     }
+    appendRootSteering(k, s.sid);
     _ = appendReports(k, s.sid);
     // replay: recorded background reports arrive where they did
     for (replay.dueReports(k, s.sid)) |rep| _ = k.store.append(a, s.sid, "agent_report", rep.payload, .{ .tainted = true }) catch {};
+}
+
+/// Accepts a message a person sent while `sid`'s turn was running. It is
+/// delivered at the turn's next step boundary as a `steer` event, so the
+/// model reads it with its next request instead of the turn restarting.
+/// Returns why an input was refused (the caller reports it to the user and
+/// hands the text back as unsent input).
+pub fn steer(k: *Kernel, sid: []const u8, text: []const u8) error{ OutOfMemory, Refused, TooMany }!void {
+    if (std.mem.trim(u8, text, " \t\r\n").len == 0) return error.Refused;
+    const gop = k.agents.root_steer.getOrPut(k.gpa, sid) catch return error.OutOfMemory;
+    if (!gop.found_existing) {
+        gop.key_ptr.* = k.gpa.dupe(u8, sid) catch {
+            _ = k.agents.root_steer.remove(sid);
+            return error.OutOfMemory;
+        };
+        gop.value_ptr.* = .{};
+    }
+    gop.value_ptr.accept(k.gpa, text, harness.limits) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Refused => error.TooMany,
+    };
+}
+
+/// How many messages are held for `sid`.
+pub fn steerQueued(k: *Kernel, sid: []const u8) usize {
+    if (k.agents.root_steer.getPtr(sid)) |st| return st.count();
+    return 0;
+}
+
+/// Appends the inputs held for `sid` as `steer` events and clears the queue.
+/// Called at each step boundary while the turn runs.
+pub fn appendRootSteering(k: *Kernel, sid: []const u8) void {
+    const st = k.agents.root_steer.getPtr(sid) orelse return;
+    if (st.isEmpty()) return;
+    var batch = st.drain();
+    defer batch.deinit(k.gpa);
+    for (batch.list.items) |it| {
+        var scratch: std.heap.ArenaAllocator = .init(k.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const payload = std.fmt.allocPrint(a, "{{\"text\":{f},\"from\":\"user\"}}", .{json.fmtString(it.text)}) catch continue;
+        _ = k.store.append(a, sid, "steer", payload, .{}) catch {};
+    }
+}
+
+/// The inputs still held for `sid`, handed back when a turn ends before
+/// they were delivered. The caller owns the batch.
+pub fn takeUndeliveredSteering(k: *Kernel, sid: []const u8) harness.Batch {
+    const st = k.agents.root_steer.getPtr(sid) orelse return .{};
+    return st.takeAll();
 }
 
 /// Writes undelivered background reports for `sid` as agent_report events.

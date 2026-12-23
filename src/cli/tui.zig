@@ -1669,12 +1669,43 @@ pub const Ui = struct {
         ui.ed.hist_idx = ui.ed.history.items.len;
         ui.scroll = 0;
         if (text[0] == '/') return ui.runCommand(text);
-        if (ui.in_kernel) {
-            ui.queue.append(ui.gpa, ui.gpa.dupe(u8, text) catch return) catch {};
-            ui.setHint("queued · runs when this turn ends");
+        // While a turn runs, a message joins it at the next step boundary so
+        // the model redirects without losing the work in progress; a line
+        // that names a kernel command still waits for the turn to end.
+        if (ui.busy and ui.s.sid.len > 0 and !ui.in_kernel) return ui.steerTurn(text);
+        if (ui.in_kernel) return ui.steerOrQueue(text);
+        ui.runTurn(text);
+    }
+
+    /// Hand a message to the running turn: the model reads it with its next
+    /// request. The composer is cleared either way, and a refused input is
+    /// put back so nothing a person typed is lost.
+    fn steerTurn(ui: *Ui, text: []const u8) void {
+        oi.subagent.steer(ui.k, ui.s.sid, text) catch |e| return switch (e) {
+            error.OutOfMemory => ui.setHint("out of memory: the message was not sent"),
+            error.Refused => ui.setHint("nothing to send"),
+            error.TooMany => {
+                ui.queue.append(ui.gpa, ui.gpa.dupe(u8, text) catch return) catch {};
+                ui.setHint("too many messages held · queued for when this turn ends");
+            },
+        };
+        ui.setHint("sent to the running agent · it sees this at its next step");
+    }
+
+    /// A line that arrived while a turn was running and cannot join it:
+    /// keep it for when the turn ends.
+    fn steerOrQueue(ui: *Ui, text: []const u8) void {
+        if (ui.s.sid.len > 0) {
+            oi.subagent.steer(ui.k, ui.s.sid, text) catch {
+                ui.queue.append(ui.gpa, ui.gpa.dupe(u8, text) catch return) catch {};
+                ui.setHint("queued · runs when this turn ends");
+                return;
+            };
+            ui.setHint("sent to the running agent · it sees this at its next step");
             return;
         }
-        ui.runTurn(text);
+        ui.queue.append(ui.gpa, ui.gpa.dupe(u8, text) catch return) catch {};
+        ui.setHint("queued · runs when this turn ends");
     }
 
     fn runCommand(ui: *Ui, line: []const u8) void {
@@ -1684,9 +1715,7 @@ pub const Ui = struct {
         const cmd = repl.find(first[1..]);
         if (cmd == null and repl.isKernelCommand(ui.k, line)) {
             if (ui.in_kernel) {
-                ui.queue.append(ui.gpa, ui.gpa.dupe(u8, line) catch return) catch {};
-                ui.setHint("queued · runs when this turn ends");
-                return;
+                return ui.steerOrQueue(line);
             }
             return ui.runTurn(line);
         }

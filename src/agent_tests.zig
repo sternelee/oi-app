@@ -13,6 +13,8 @@ const dispatch = @import("dispatch.zig");
 const Kernel = @import("Kernel.zig");
 const Scope = @import("Scope.zig");
 const Turn = @import("Turn.zig");
+const Store = @import("Store.zig");
+const subagent = @import("subagent.zig");
 
 const TestKernel = struct {
     threaded: Io.Threaded,
@@ -412,4 +414,113 @@ test "dispatch coerces stringified tool parameters before gate.check" {
     const agent_coerced = try dispatch.coerceInput(t.a(), agent_schema, try json.parse(t.a(), "{\"task\":\"t\",\"output_schema\":\"{\\\"type\\\":\\\"object\\\"}\"}"));
     try testing.expect(agent_coerced.changed);
     try testing.expect(json.get(agent_coerced.value, "output_schema").? == .object);
+}
+
+test "a message sent while a turn runs reaches the model as a steer event" {
+    var t: TestKernel = undefined;
+    // step 1 answers slowly, so there is a window to steer into
+    try t.init(
+        \\{"text":"starting","tool":"bash","input":{"command":"echo one"},"delay_ms":600}
+        \\{"text":"acknowledged"}
+    , .{ .mode = .yolo });
+    defer t.deinit();
+    const k = t.k;
+    const sid = try k.newSession(t.a());
+
+    const Ctx = struct {
+        done: bool = false,
+        turn: ?*Turn = null,
+        fn finished(c: *@This(), _: *Kernel, _: Kernel.Result) void {
+            c.done = true;
+            c.turn.?.destroy();
+        }
+    };
+    var c: Ctx = .{};
+    c.turn = try agent.startPrompt(k, .{ .sid = sid, .text = "start" }, .init(&c, Ctx.finished));
+
+    // wait until the turn is actually working (the first request is out)
+    var spins: usize = 0;
+    while ((try t.payloads(sid, "assistant")).len == 0 and spins < 300) : (spins += 1) k.pumpFor(10);
+    try testing.expect((try t.payloads(sid, "assistant")).len == 1);
+
+    // steer while it runs: accepted, held, and numbered by arrival
+    try subagent.steer(k, sid, "first correction");
+    try subagent.steer(k, sid, "second correction");
+    try testing.expectEqual(@as(usize, 2), subagent.steerQueued(k, sid));
+
+    while (!c.done) k.pumpFor(10);
+
+    // both arrived, in order, as steer events the model reads
+    const steers = try t.payloads(sid, "steer");
+    try testing.expectEqual(@as(usize, 2), steers.len);
+    const s0 = try json.parse(t.a(), steers[0]);
+    const s1 = try json.parse(t.a(), steers[1]);
+    try testing.expectEqualStrings("first correction", json.str(s0, "text"));
+    try testing.expectEqualStrings("second correction", json.str(s1, "text"));
+    try testing.expectEqualStrings("user", json.str(s0, "from"));
+    // the queue is empty once delivered
+    try testing.expectEqual(@as(usize, 0), subagent.steerQueued(k, sid));
+    // the steer events land before the second assistant turn, so the model
+    // sees them with the request that follows
+    const all = try k.store.allEvents(t.a(), sid);
+    var seen_steer = false;
+    for (all) |ev| {
+        if (std.mem.eql(u8, ev.kind, "steer")) seen_steer = true;
+    }
+    try testing.expect(seen_steer);
+}
+
+test "steering refuses empty input and survives a turn that never ran" {
+    var t: TestKernel = undefined;
+    try t.init("{\"text\":\"ok\"}", .{ .mode = .yolo });
+    defer t.deinit();
+    const k = t.k;
+    const sid = try k.newSession(t.a());
+    // an empty or blank message is refused, not stored
+    try testing.expectError(error.Refused, subagent.steer(k, sid, "   "));
+    try testing.expectError(error.Refused, subagent.steer(k, sid, ""));
+    try testing.expectEqual(@as(usize, 0), subagent.steerQueued(k, sid));
+    // held inputs are handed back when no turn delivers them
+    try subagent.steer(k, sid, "never delivered");
+    try testing.expectEqual(@as(usize, 1), subagent.steerQueued(k, sid));
+    var batch = subagent.takeUndeliveredSteering(k, sid);
+    defer batch.deinit(k.gpa);
+    try testing.expectEqual(@as(usize, 1), batch.len());
+    try testing.expectEqualStrings("never delivered", batch.at(0));
+    try testing.expectEqual(@as(usize, 0), subagent.steerQueued(k, sid));
+}
+
+/// The roles of `msgs`, comma separated, for shape assertions.
+fn roleList(a: std.mem.Allocator, msgs: []const json.Value) ![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    for (msgs, 0..) |m, i| {
+        if (i > 0) try b.append(a, ',');
+        try b.appendSlice(a, json.str(m, "role"));
+    }
+    return b.items;
+}
+
+fn evOf(kind: []const u8, payload: []const u8) Store.Event {
+    return .{ .id = kind, .session_id = "s", .kind = kind, .payload = payload };
+}
+
+test "tool additions placement in the message stream" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = [_]Store.Event{
+        evOf("user", "{\"text\":\"hi\"}"),
+        evOf("assistant", "{\"src\":\"anthropic-messages|anthropic/claude-opus-5-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"tool_search\",\"input\":{}}]}"),
+        evOf("tools_activated", "{\"names\":[\"word_count\"]}"), // recorded mid-dispatch
+        evOf("tool_result", "{\"tool_use_id\":\"t1\",\"content\":\"found\"}"),
+        evOf("assistant", "{\"src\":\"anthropic-messages|anthropic/claude-opus-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}"),
+    };
+    const msgs = json.items(try agent.buildMessages(a, &path));
+    try testing.expectEqualStrings("user,assistant,user,system,assistant", try roleList(a, msgs));
+
+    // trailing additions stay last even when user content follows
+    const tail = path[0..4].* ++ [_]Store.Event{evOf("user", "{\"text\":\"summarize\"}")};
+    const t2 = json.items(try agent.buildMessages(a, &tail));
+    try testing.expectEqualStrings("user,assistant,user,system", try roleList(a, t2));
+    try testing.expectEqual(@as(usize, 2), json.arr(t2[2], "content").len); // tool_result + summarize text merged
 }

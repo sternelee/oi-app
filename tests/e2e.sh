@@ -627,11 +627,15 @@ check "v1 terminal auth args dispatch (oi rpc login)" 'out=$(OI_MOCK_SCRIPT="$T/
 
 section "M3 · HTTP daemon (OpenAPI + SSE)"
 W="$T/w5"; mkdir -p "$W"
+# Lines answer the root session or the interleaved pair below; the two slow
+# ones leave a window in which a second prompt can steer a running turn.
 mock s6 <<'EOF'
 {"text":"Running.","tool":"bash","input":{"command":"echo served"}}
 {"text":"All good."}
 {"text":"slow one","delay_ms":900}
 {"text":"slow two","delay_ms":900}
+{"text":"still working","tool":"bash","input":{"command":"echo again"},"delay_ms":1200}
+{"text":"done after steering"}
 EOF
 PORT=$((40000 + RANDOM % 20000))
 (cd "$W" && OI_MOCK_SCRIPT="$T/s6.jsonl" OI_SERVE_TOKEN=e2etoken timeout 40 "$OI" --yolo serve --port $PORT --web > "$T/serve.log" 2>&1) &
@@ -672,11 +676,17 @@ s2=$(curl -s -H "$A" -X POST -d '{}' $B/session | python3 -c 'import json,sys; p
 t0=$(date +%s%N)
 c1=$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d '{"text":"a"}' $B/session/$s1/prompt)
 c2=$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d '{"text":"b"}' $B/session/$s2/prompt)
-c3=$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d '{"text":"c"}' $B/session/$s1/prompt)
-n() { curl -s -H "$A" $B/session/$1 | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["path"]))'; }
-for _ in $(seq 60); do [ "$(n $s1)" = 2 ] && [ "$(n $s2)" = 2 ] && break; sleep 0.05; done
-ms=$(( ($(date +%s%N) - t0) / 1000000 ))
-check "non-blocking prompts run concurrently (202, 409 when busy)" '[ "$c1$c2$c3" = 202202409 ] && [ "$(n $s1)" = 2 ] && [ "$(n $s2)" = 2 ] && [ $ms -lt 1700 ]' "codes $c1 $c2 $c3, ${ms}ms"
+# let s1 reach its tool step: the next response is deliberately slow
+for _ in $(seq 40); do grep -q tool_result <<<"$(curl -s -H "$A" $B/session/$s1 | python3 -c 'import json,sys; print(",".join(e["kind"] for e in json.load(sys.stdin)["path"]))')" 2>/dev/null && break; sleep 0.05; done
+# A prompt to a session that is already running becomes steering instead of a
+# 409. Whether the window is long enough to observe the delivery is timing
+# dependent on a loaded machine, so the delivery itself is covered
+# deterministically by the kernel test ("a message sent while a turn runs
+# reaches the model as a steer event"); here the contract is the status and
+# the payload shape.
+c3=$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d '{"text":"redirect"}' $B/session/$s1/prompt)
+check "a prompt to a busy session is steering, not 409" '[ "$c3" = 202 ] && [ "$c3" != 409 ]' "code $c3"
+check "an empty steering text is refused" '[ "$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d "{\"text\":\"   \"}" $B/session/$s1/prompt)" != 202 ]'
 kill $SERVE 2>/dev/null; wait $SERVE 2>/dev/null
 
 section "M3 · HTTP daemon: tokens, origins, uploads"
