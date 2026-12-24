@@ -524,3 +524,69 @@ test "tool additions placement in the message stream" {
     try testing.expectEqualStrings("user,assistant,user,system", try roleList(a, t2));
     try testing.expectEqual(@as(usize, 2), json.arr(t2[2], "content").len); // tool_result + summarize text merged
 }
+
+test "a delivered steer is announced to clients" {
+    var t: TestKernel = undefined;
+    // step 1 is slow enough to steer into
+    try t.init(
+        \\{"text":"starting","tool":"bash","input":{"command":"echo one"},"delay_ms":600}
+        \\{"text":"acknowledged"}
+    , .{ .mode = .yolo });
+    defer t.deinit();
+    const k = t.k;
+    const sid = try k.newSession(t.a());
+
+    // Collect every update a client would see.
+    const Sink = struct {
+        steers: std.ArrayList([]const u8) = .empty,
+        gpa: std.mem.Allocator,
+        ids: std.ArrayList([]const u8) = .empty,
+        fn on(c: *@This(), u: Kernel.Update) void {
+            if (u.kind != .steer) return;
+            c.steers.append(c.gpa, c.gpa.dupe(u8, u.text) catch return) catch {};
+            c.ids.append(c.gpa, c.gpa.dupe(u8, u.tool_id) catch return) catch {};
+        }
+    };
+    var sink: Sink = .{ .gpa = k.gpa };
+    defer {
+        for (sink.steers.items) |x| k.gpa.free(x);
+        for (sink.ids.items) |x| k.gpa.free(x);
+        sink.steers.deinit(k.gpa);
+        sink.ids.deinit(k.gpa);
+    }
+    const sub = k.subscribe(.init(&sink, Sink.on));
+    defer k.unsubscribe(sub);
+
+    const Ctx = struct {
+        done: bool = false,
+        turn: ?*Turn = null,
+        fn finished(c: *@This(), _: *Kernel, _: Kernel.Result) void {
+            c.done = true;
+            c.turn.?.destroy();
+        }
+    };
+    var c: Ctx = .{};
+    c.turn = try agent.startPrompt(k, .{ .sid = sid, .text = "start" }, .init(&c, Ctx.finished));
+
+    var spins: usize = 0;
+    while ((try t.payloads(sid, "assistant")).len == 0 and spins < 300) : (spins += 1) k.pumpFor(10);
+    try subagent.steer(k, sid, "a mid-turn note");
+    while (!c.done) k.pumpFor(10);
+
+    // The client heard it exactly once, with the recorded event id so an
+    // echoing client can dedupe instead of showing it twice.
+    try testing.expectEqual(@as(usize, 1), sink.steers.items.len);
+    try testing.expectEqualStrings("a mid-turn note", sink.steers.items[0]);
+    const steers = try t.payloads(sid, "steer");
+    try testing.expectEqual(@as(usize, 1), steers.len);
+    // the announced id is the event on disk, not a fresh one
+    const events = try k.store.allEvents(t.a(), sid);
+    var found_id = false;
+    for (events) |ev| {
+        if (std.mem.eql(u8, ev.kind, "steer")) {
+            try testing.expectEqualStrings(ev.id, sink.ids.items[0]);
+            found_id = true;
+        }
+    }
+    try testing.expect(found_id);
+}

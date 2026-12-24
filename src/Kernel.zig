@@ -160,6 +160,10 @@ pub const Update = struct {
         /// A root session was named (text: the title): first after its
         /// first message, then again when the generated title replaces it.
         title = 11,
+        /// A message was recorded from a person while a turn was running
+        /// (text: what they typed). Clients that echo input locally use this
+        /// to avoid showing it twice; clients that do not echo gain it.
+        steer = 12,
 
         pub fn name(k: Kind) []const u8 {
             return @tagName(k);

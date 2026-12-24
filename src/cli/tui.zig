@@ -1253,6 +1253,10 @@ pub const Ui = struct {
             },
             .turn_end => ui.open = null,
             .title => if (std.mem.eql(u8, u.session_id, ui.s.sid)) ui.setTitle(util.firstLine(u.text, 60)),
+            // The composer echoed this locally when it was typed, and
+            // `steerTurn` already showed it joined the turn. Drawing it again
+            // here would show every steered message twice.
+            .steer => {},
             .agent_start, .agent_end, .agent_status, .turn_start => {},
         }
         ui.tick(ui.k);

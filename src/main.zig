@@ -611,6 +611,12 @@ const LineClient = struct {
                 std.debug.print("{s}error: {s}{s}\n", .{ if (c.tty) "\x1b[31m" else "", u.text, reset });
             },
             .turn_end => c.endThink(),
+            // Line mode never echoes input itself, so the steer is the first
+            // time this text appears: print it like a prompt.
+            .steer => {
+                c.endThink();
+                std.debug.print("{s}❯ {s}{s}\n", .{ if (c.tty) "\x1b[36m" else "", u.text, reset });
+            },
             .agent_start, .agent_end, .agent_status, .turn_start, .title => {},
         }
     }
@@ -639,7 +645,7 @@ const LineClient = struct {
             },
             .agent_status, .notice => std.debug.print("{s}{s}  {s}: {s}{s}\n", .{ pad, dim, u.agent, u.text, reset }),
             .@"error" => std.debug.print("{s}{s}  {s}: error: {s}{s}\n", .{ pad, if (c.tty) "\x1b[31m" else "", u.agent, u.text, reset }),
-            .text, .thinking, .tool_result, .turn_end, .turn_start, .title => {},
+            .text, .thinking, .tool_result, .turn_end, .turn_start, .title, .steer => {},
         }
     }
 

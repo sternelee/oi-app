@@ -984,7 +984,13 @@ pub fn appendRootSteering(k: *Kernel, sid: []const u8) void {
         defer scratch.deinit();
         const a = scratch.allocator();
         const payload = std.fmt.allocPrint(a, "{{\"text\":{f},\"from\":\"user\"}}", .{json.fmtString(it.text)}) catch continue;
-        _ = k.store.append(a, sid, "steer", payload, .{}) catch {};
+        const ev = k.store.append(a, sid, "steer", payload, .{}) catch continue;
+        // Tell every client, so one that does not echo input locally still
+        // shows what the person sent. `tool_id` carries the event id, which
+        // lets an echoing client drop its optimistic copy instead of showing
+        // the message twice.
+        const sc = k.scopeOf(sid) orelse k.base;
+        k.emitFor(sc, .{ .kind = .steer, .text = it.text, .tool_id = ev.id });
     }
 }
 

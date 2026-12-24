@@ -1113,6 +1113,10 @@ fn sink(r: *Rpc, u: Kernel.Update) void {
         },
         .notice, .@"error", .agent_status => if (r.notices) update(r, sid, "{{\"sessionUpdate\":\"notice\",\"severity\":\"{s}\",\"title\":{f}}}", .{ if (u.kind == .@"error") "error" else "info", json.fmtString(util.firstLine(u.text, 300)) }),
         .title => update(r, sid, "{{\"sessionUpdate\":\"session_info_update\",\"title\":{f}}}", .{json.fmtString(u.text)}),
+        // What the person sent while the turn was running. It is already on
+        // disk as a `steer` event; this carries it to a client that is not
+        // replaying the session.
+        .steer => update(r, sid, "{{\"sessionUpdate\":\"user_message_chunk\",\"messageId\":{f},\"content\":{{\"type\":\"text\",\"text\":{f}}}}}", .{ json.fmtString(u.tool_id), json.fmtString(u.text) }),
         .turn_start => {
             // root work: running (a turn started by this connection, or one
             // the kernel started on its own after a background report)

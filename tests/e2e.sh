@@ -635,6 +635,7 @@ mock s6 <<'EOF'
 {"text":"slow one","delay_ms":900}
 {"text":"slow two","delay_ms":900}
 {"text":"still working","tool":"bash","input":{"command":"echo again"},"delay_ms":1200}
+{"text":"a slow reply for the attachment check","delay_ms":3000}
 {"text":"done after steering"}
 EOF
 PORT=$((40000 + RANDOM % 20000))
@@ -687,6 +688,14 @@ for _ in $(seq 40); do grep -q tool_result <<<"$(curl -s -H "$A" $B/session/$s1 
 c3=$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d '{"text":"redirect"}' $B/session/$s1/prompt)
 check "a prompt to a busy session is steering, not 409" '[ "$c3" = 202 ] && [ "$c3" != 409 ]' "code $c3"
 check "an empty steering text is refused" '[ "$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d "{\"text\":\"   \"}" $B/session/$s1/prompt)" != 202 ]'
+# Attachments cannot join a running turn: text can, images and files cannot,
+# and dropping them silently would lose what the person sent. A fresh
+# session with a long first response makes the window deterministic.
+sa=$(curl -s -H "$A" -X POST -d '{}' $B/session | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -s -o /dev/null -H "$A" -X POST -d '{"text":"slow"}' $B/session/$sa/prompt
+att=$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d '{"text":"x","images":[{"media_type":"image/png","data":"iVBORw0KGgo="}]}' $B/session/$sa/prompt)
+attsay=$(curl -s -H "$A" -X POST -d '{"text":"y","files":[{"name":"a.txt","data":"aGk="}]}' $B/session/$sa/prompt)
+check "attachments cannot join a running turn (409, not a silent drop)" '[ "$att" = 409 ] && grep -q "cannot join it" <<<"$attsay"' "image=$att files=$attsay"
 kill $SERVE 2>/dev/null; wait $SERVE 2>/dev/null
 
 section "M3 · HTTP daemon: tokens, origins, uploads"
