@@ -15,10 +15,17 @@ zig build e2e                   # end-to-end tests (offline, no API key)
 ```
 
 `zig build guard` runs [scripts/check_boundaries.py](scripts/check_boundaries.py), which enforces the invariants that
-[architecture.md](architecture.md) states but the compiler cannot see: `src/harness.zig` imports nothing but `std`
-(its decisions must stay replayable), `src/wire/` adapters never reach `Kernel`, `Store`, `Turn` or `dispatch` (they
-encode a request through `wire/env.zig` instead), and no module imports itself. `zig build test` includes it, so a
-boundary break fails the tests.
+[architecture.md](architecture.md) states but the compiler cannot see. `zig build test` includes it, so a boundary
+break fails the tests:
+
+- `src/harness.zig` imports nothing but `std` (its decisions must stay replayable);
+- `src/wire/` adapters import only an explicit allowlist (`config`, `catalog`, `json`, `util`, `media`,
+  `subscription`, `llm`, `std`, and the wire layer itself), and never name the `Kernel` type in code;
+- nothing outside `src/wire/` imports it except `llm.zig` and `oi.zig`;
+- the transitive import closure of `src/wire/` and `src/plane/` never contains a client (`serve`, `rpc`, `main`,
+  `cli/`);
+- no module imports itself;
+- `include/oi.h`'s `enum oi_event_kind` matches `Kernel.Update.Kind` member for member and value for value.
 
 `zig build perf` runs [scripts/check_perf.py](scripts/check_perf.py): medians for `--version`, `--help`, `sessions`
 and one real `-p` turn against the mock provider, each with a ceiling, plus a relative check against

@@ -7,7 +7,10 @@
 //! per request.
 //!
 //! `scripts/check_boundaries.py` fails the build when a file under `src/wire/`
-//! imports `Kernel`, `Turn`, `Store`, `dispatch`, `tools`, `gate` or `agent`.
+//! imports anything outside the shared contract (config, catalog, json, util,
+//! media, subscription), `llm.zig`, `std` and the wire layer itself, or names
+//! the `Kernel` type in code. The whitelist is deliberate: a new kernel module
+//! stays out of reach until someone adds it here.
 
 const std = @import("std");
 const config = @import("../config.zig");
