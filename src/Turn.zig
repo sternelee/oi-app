@@ -554,13 +554,14 @@ fn modelDone(t: *Turn, k: *Kernel, _: Kernel.Result) void {
     // after the step budget ran out, the report is the last step
     if (uses.len == 0) {
         if (t.wrap_up) return t.finish(t.wrap_reason, "");
-        switch (harness.onResponse(&t.rec, cut_off, false, hasText(res.content), t.step, t.max_steps, limits)) {
+        const end_turn = std.mem.eql(u8, res.stop_reason, "end_turn");
+        switch (harness.onResponseWithEnd(&t.rec, cut_off, false, hasText(res.content), end_turn, t.step, t.max_steps, limits)) {
             .stop => if (cut_off) return t.finish("max_tokens", ""),
             .continue_cutoff => {
                 t.flushNote();
                 return t.nextStep();
             },
-            .nudge_empty => if (std.mem.eql(u8, res.stop_reason, "end_turn") and harness.takeNudge(&t.rec, limits)) {
+            .nudge_empty => if (harness.takeNudge(&t.rec, limits)) {
                 k.noticeFor(s, "the model returned an empty response; asking it to continue", .{});
                 t.addNote("Your last response was empty. Continue with the task, or give your final answer.");
                 return t.nextStep();

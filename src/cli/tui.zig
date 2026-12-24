@@ -1669,43 +1669,39 @@ pub const Ui = struct {
         ui.ed.hist_idx = ui.ed.history.items.len;
         ui.scroll = 0;
         if (text[0] == '/') return ui.runCommand(text);
-        // While a turn runs, a message joins it at the next step boundary so
-        // the model redirects without losing the work in progress; a line
-        // that names a kernel command still waits for the turn to end.
-        if (ui.busy and ui.s.sid.len > 0 and !ui.in_kernel) return ui.steerTurn(text);
-        if (ui.in_kernel) return ui.steerOrQueue(text);
+        // A message typed while a turn runs joins it at the next step
+        // boundary, so the model redirects without the turn restarting and
+        // without losing the work in progress. Anything typed while a
+        // command (not a turn) runs waits for it, as before.
+        if (ui.turnRunning()) return ui.steerTurn(text);
+        if (ui.in_kernel) return ui.enqueue(text, "queued · runs when this command ends");
         ui.runTurn(text);
     }
 
-    /// Hand a message to the running turn: the model reads it with its next
-    /// request. The composer is cleared either way, and a refused input is
-    /// put back so nothing a person typed is lost.
+    /// A turn is running: `busy` covers it, but a command is not a turn.
+    fn turnRunning(ui: *const Ui) bool {
+        return ui.busy and ui.s.sid.len > 0;
+    }
+
+    /// Hand a message to the running turn. The text stays visible in the
+    /// transcript, and a refusing queue keeps it for after the turn instead
+    /// of dropping it.
     fn steerTurn(ui: *Ui, text: []const u8) void {
         oi.subagent.steer(ui.k, ui.s.sid, text) catch |e| return switch (e) {
             error.OutOfMemory => ui.setHint("out of memory: the message was not sent"),
             error.Refused => ui.setHint("nothing to send"),
-            error.TooMany => {
-                ui.queue.append(ui.gpa, ui.gpa.dupe(u8, text) catch return) catch {};
-                ui.setHint("too many messages held · queued for when this turn ends");
-            },
+            error.TooMany => ui.enqueue(text, "too many messages held · runs after this turn"),
         };
-        ui.setHint("sent to the running agent · it sees this at its next step");
+        // Remote clients see the steer event when they reload the session;
+        // the terminal shows it now because this is where it was typed.
+        ui.addText(ui.fmt(dim ++ "› {s}" ++ dim ++ "  (joined the running turn)" ++ reset, .{text}), true);
+        ui.setHint("sent to the running agent · it reads this at its next step");
     }
 
-    /// A line that arrived while a turn was running and cannot join it:
-    /// keep it for when the turn ends.
-    fn steerOrQueue(ui: *Ui, text: []const u8) void {
-        if (ui.s.sid.len > 0) {
-            oi.subagent.steer(ui.k, ui.s.sid, text) catch {
-                ui.queue.append(ui.gpa, ui.gpa.dupe(u8, text) catch return) catch {};
-                ui.setHint("queued · runs when this turn ends");
-                return;
-            };
-            ui.setHint("sent to the running agent · it sees this at its next step");
-            return;
-        }
-        ui.queue.append(ui.gpa, ui.gpa.dupe(u8, text) catch return) catch {};
-        ui.setHint("queued · runs when this turn ends");
+    /// Keeps a line for after the current turn or command.
+    fn enqueue(ui: *Ui, text: []const u8, hint: []const u8) void {
+        ui.queue.append(ui.gpa, ui.gpa.dupe(u8, text) catch return) catch return;
+        ui.setHint(hint);
     }
 
     fn runCommand(ui: *Ui, line: []const u8) void {
@@ -1714,9 +1710,9 @@ pub const Ui = struct {
         const first: []const u8 = words.next() orelse "/";
         const cmd = repl.find(first[1..]);
         if (cmd == null and repl.isKernelCommand(ui.k, line)) {
-            if (ui.in_kernel) {
-                return ui.steerOrQueue(line);
-            }
+            // A command is not model text: it waits for the turn to end and
+            // then runs, so `/model` never reaches the model as a sentence.
+            if (ui.in_kernel) return ui.enqueue(line, "queued · runs when this turn ends");
             return ui.runTurn(line);
         }
         if (ui.in_kernel and repl.is(cmd, "exit")) {
@@ -1790,6 +1786,12 @@ pub const Ui = struct {
         ui.busy = false;
         ui.in_kernel = false;
         ui.open = null;
+        // Text typed too late for this turn would otherwise sit in the
+        // session queue until someone prompted again: run it next.
+        var late = oi.subagent.takeUndeliveredSteering(k, ui.s.sid);
+        defer late.deinit(ui.gpa);
+        for (0..late.len()) |i| ui.queue.append(ui.gpa, ui.gpa.dupe(u8, late.at(i)) catch continue) catch continue;
+        if (late.len() > 0) ui.setHint("the turn ended first · running what you typed next");
         if (res.err.len > 0 and !ui.turn_error) ui.addText(ui.fmt("\x1b[31m✗ {s}" ++ reset, .{res.err}), true);
         const cancelled = std.mem.eql(u8, res.stop_reason, "cancelled");
         if (cancelled) ui.addText("\x1b[33m· cancelled" ++ reset, true);

@@ -133,6 +133,13 @@ pub fn takeOverflowRetry(rec: *Recovery, l: Limits) bool {
 /// `has_tools` is true when the response carries at least one complete tool
 /// call, `has_text` when it carries non-blank text.
 pub fn onResponse(rec: *const Recovery, cut_off: bool, has_tools: bool, has_text: bool, step: u32, max_steps: u32, l: Limits) Verdict {
+    return onResponseWithEnd(rec, cut_off, has_tools, has_text, true, step, max_steps, l);
+}
+
+/// The same decision with the reason the model stopped. Only an `end_turn`
+/// with no text is a slip worth nudging; a response that stopped for another
+/// reason (`pause_turn`, `refusal`, a tool-specific stop) is honoured.
+pub fn onResponseWithEnd(rec: *const Recovery, cut_off: bool, has_tools: bool, has_text: bool, end_turn: bool, step: u32, max_steps: u32, l: Limits) Verdict {
     if (cut_off) {
         // A cut-off response's tool calls never ran, so it is always "take
         // another step"; the turn only stops when the streak is too long or
@@ -141,8 +148,10 @@ pub fn onResponse(rec: *const Recovery, cut_off: bool, has_tools: bool, has_text
         return .continue_cutoff;
     }
     if (has_tools) return .proceed;
-    // An empty answer is almost always a slip: ask once for more.
-    if (!has_text and rec.nudges < l.max_empty_nudges and step + 1 < max_steps) return .nudge_empty;
+    // An empty answer to an end_turn is almost always a slip: ask once for
+    // more. Any other stop reason is the provider saying something, not the
+    // model forgetting to answer.
+    if (end_turn and !has_text and rec.nudges < l.max_empty_nudges and step + 1 < max_steps) return .nudge_empty;
     return .proceed;
 }
 
@@ -218,10 +227,9 @@ pub const Steering = struct {
         if (trimmed.len == 0) return error.Refused;
         if (s.items.items.len >= l.steering_max_texts) return error.Refused;
         const cut = cutUtf8(trimmed, l.steering_max_bytes);
-        var copy = try a.dupe(u8, cut);
+        const copy = try a.dupe(u8, cut);
         errdefer a.free(copy);
         try s.items.append(a, .{ .text = copy, .owned = true });
-        copy = undefined;
     }
 
     /// The texts to append as `steer` events, oldest first, and a reset of
@@ -407,4 +415,37 @@ test "a drained steering queue is empty" {
     try t.expect(st.isEmpty());
     // deinit after a drain frees nothing twice
     try t.expectEqual(@as(usize, 0), st.items.items.len);
+}
+
+test "only an empty end_turn is nudged" {
+    const t = std.testing;
+    var rec: Recovery = .{};
+    // pause_turn / refusal with no text is honoured, not nudged
+    try t.expectEqual(Verdict.proceed, onResponseWithEnd(&rec, false, false, false, false, 0, 20, .{}));
+    try t.expectEqual(@as(u8, 0), rec.nudges);
+    // end_turn with no text is the slip the nudge exists for
+    try t.expectEqual(Verdict.nudge_empty, onResponseWithEnd(&rec, false, false, false, true, 0, 20, .{}));
+}
+
+test "steering allocations are failure-safe" {
+    const t = std.testing;
+    var i: usize = 0;
+    // Fail each allocation in turn: no path may leak or double free.
+    while (i < 24) : (i += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = i });
+        const a = failing.allocator();
+        var st: Steering = .{};
+        if (st.accept(a, "alpha", .{})) |_| {
+            _ = st.accept(a, "beta", .{}) catch {};
+        } else |_| {}
+        st.deinit(a);
+        // drain then deinit must not double free either
+        var st2: Steering = .{};
+        if (st2.accept(a, "gamma", .{})) |_| {
+            var batch = st2.drain();
+            batch.deinit(a);
+        } else |_| {}
+        st2.deinit(a);
+    }
+    try t.expect(true);
 }

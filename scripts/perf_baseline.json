@@ -3,9 +3,9 @@
   "platform": "Darwin",
   "mode": "fast",
   "commands": {
-    "version": 3.11,
-    "help": 3.11,
-    "sessions": 4.0,
-    "print": 4.92
+    "version": 4.27,
+    "help": 4.04,
+    "sessions": 5.01,
+    "print": 5.95
   }
 }

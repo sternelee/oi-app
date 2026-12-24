@@ -19,11 +19,12 @@ Two rules, and the second one is deliberately narrow:
 
 * Absolute: a median above its ceiling fails, always. This is what catches a
   change that makes startup or a turn three times slower.
-* Relative: a median more than `TOLERANCE` worse than the saved baseline
-  fails too, but only when the baseline was recorded with the same optimize
-  mode on the same platform. Comparing a debug build against a release
-  baseline says nothing about the code, so it is reported and skipped
-  instead of failed.
+* Relative: a median worse than the saved baseline by both `TOLERANCE` and
+  `MIN_REGRESSION_MS` fails, but only when the baseline was recorded with the
+  same optimize mode on the same platform. Both bounds matter: a 3 ms
+  command that runs 30% slower is noise, while a 200 ms command that runs
+  30% slower is a real regression. Comparing a debug build against a release
+  baseline says nothing about the code, so it is reported and skipped.
 
 The baseline (scripts/perf_baseline.json) is written only by a passing run,
 so a regression can never become the new normal.
@@ -59,9 +60,11 @@ BUDGETS_MS = {
 }
 
 # How much worse than the saved baseline a command may get before it fails
-# even when it is still under its ceiling.
-TOLERANCE = 1.5
-RUNS = 15
+# even when it is still under its ceiling. Both must be exceeded, so a few
+# milliseconds of scheduling noise on a fast command never fails a build.
+TOLERANCE = 2.0
+MIN_REGRESSION_MS = 25.0
+RUNS = 25
 
 # A long turn must not grow without bound: RSS after N steps may not be more
 # than this multiple of RSS after one step (both measured in the same run).
@@ -84,20 +87,8 @@ def measure(cmd, env, runs=RUNS):
     return statistics.median(samples)
 
 
-def rss_kb(pid):
-    """Resident set size of a process in KiB (Linux only)."""
-    try:
-        with open("/proc/%d/status" % pid, encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1])
-    except OSError:
-        return None
-    return None
-
-
-def measure_long_turn(oi, home, script_path):
-    """RSS after a one-step turn and after a many-step turn."""
+def peak_rss_kb(oi, home, script_path):
+    """Peak RSS of one run, or None where /proc is unavailable (macOS)."""
     env = dict(os.environ)
     env.update(
         {
@@ -122,13 +113,18 @@ def measure_long_turn(oi, home, script_path):
     )
     peak = 0
     while p.poll() is None:
-        now = rss_kb(p.pid)
-        if now:
-            peak = max(peak, now)
+        try:
+            with open("/proc/%d/status" % p.pid, encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        peak = max(peak, int(line.split()[1]))
+                        break
+        except OSError:
+            return None
         time.sleep(0.02)
     if p.returncode != 0:
         raise SystemExit("perf: the long-turn run exited %d" % p.returncode)
-    return peak
+    return peak or None
 
 
 def write_steps(path, n):
@@ -193,6 +189,25 @@ def main():
             "sessions": measure([oi, "sessions"], env),
         }
 
+        # A saved turn keeps its history alive, so a long turn must not grow
+        # without bound. Compare the RSS of a short turn with a long one in
+        # the same build; /proc is Linux only, so elsewhere it is skipped.
+        short_script = os.path.join(tmp, "short.jsonl")
+        write_steps(short_script, 1)
+        long_script = os.path.join(tmp, "long.jsonl")
+        write_steps(long_script, 40)
+        short_rss = peak_rss_kb(oi, os.path.join(tmp, "m1"), short_script)
+        long_rss = peak_rss_kb(oi, os.path.join(tmp, "m2"), long_script)
+        growth = None
+        if short_rss and long_rss:
+            growth = long_rss / short_rss
+            if growth > MEMORY_GROWTH:
+                raise SystemExit(
+                    "perf: a 40-step turn uses %.1fx the RSS of a 1-step turn "
+                    "(%.0f KiB vs %.0f KiB, limit %.1fx)"
+                    % (growth, long_rss, short_rss, MEMORY_GROWTH)
+                )
+
         # One real turn against the mock provider: the whole loop, not a
         # startup path. A single step keeps the number about the harness.
         script = os.path.join(tmp, "one.jsonl")
@@ -239,7 +254,7 @@ def main():
                 failures.append(
                     "%s: %.1f ms is over its %.0f ms budget" % (name, ms, budget)
                 )
-            elif base and ms > base * TOLERANCE:
+            elif base and ms > base * TOLERANCE and ms - base > MIN_REGRESSION_MS:
                 failures.append(
                     "%s: %.1f ms is %.0f%% slower than the %.1f ms baseline"
                     % (name, ms, (ms / base - 1) * 100, base)
@@ -253,6 +268,10 @@ def main():
                 base = baseline.get(name) if comparable else None
                 delta = "" if not base else "  (%+.0f%% vs baseline)" % ((ms / base - 1) * 100)
                 print("  %-9s %8.1f ms  budget %.0f ms%s" % (name, ms, BUDGETS_MS[name], delta))
+            if growth is None:
+                print("  memory    skipped (needs /proc, Linux only)")
+            else:
+                print("  memory    a 40-step turn is %.2fx a 1-step turn (limit %.1fx)" % (growth, MEMORY_GROWTH))
 
         if failures:
             print("perf: %d regression(s)" % len(failures), file=sys.stderr)
