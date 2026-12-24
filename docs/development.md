@@ -25,6 +25,23 @@ and one real `-p` turn against the mock provider, each with a ceiling, plus a re
 `scripts/perf_baseline.json` that applies only to the same optimize mode and platform. A passing run rewrites the
 baseline, so a regression can never become the new normal.
 
+`src/fuzz_tests.zig` holds property tests for the parsers that are written by hand here: the regex engine, the SSE
+reader, the JSON reader and writer, glob, and frontmatter. Each one derives inputs from a fixed seed, so the same
+inputs run everywhere, and asserts an invariant rather than a golden output:
+
+- nothing panics, reads out of bounds, or fails to terminate (the debug build's safety checks turn those into test
+  failures), and every compile or parse is matched by its deinit;
+- a successful regex match has real offsets, `find` and `isMatch` agree, and iteration yields non-overlapping
+  matches in order;
+- SSE parsing gives the same events however the stream is chunked;
+- whatever the JSON reader accepts, the writer turns into a document `std.json.validate` accepts and the reader
+  reproduces.
+
+`-Dfuzz-iters=N` sets the inputs per property (default 400, which keeps `zig build test` fast). CI runs the same
+tests with `-Dfuzz-iters=20000` as a longer sweep. `std.testing.fuzz` is deliberately not used: this Zig version's
+test runner returns immediately from it unless the run was started with `-ffuzz`, so a fuzz-only target would never
+execute in CI.
+
 Cross-compile with `-Dtarget`, such as `x86_64-windows-gnu`, `aarch64-macos` or `aarch64-linux-musl`. `-Dversion=1.2.3` stamps a version.
 
 ## Web UI

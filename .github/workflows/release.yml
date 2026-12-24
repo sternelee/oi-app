@@ -54,6 +54,11 @@ jobs:
       - name: Unit tests and architecture guard
         run: zig build test
 
+      - name: Parser property tests (long sweep)
+        # The same checks as `zig build test`, with 50x the inputs: a parser
+        # edge case that needs many tries to hit shows up here, not in review.
+        run: zig build test -Dfuzz-iters=20000
+
       - name: Latency budgets
         run: zig build perf -Doptimize=fast
 

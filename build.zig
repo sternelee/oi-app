@@ -6,8 +6,13 @@ pub fn build(b: *std.Build) void {
     const version = b.option([]const u8, "version", "Release version stamped into the binary (default: dev)") orelse "dev";
     const strip = b.option(bool, "strip", "Strip debug info (default: on for release builds)") orelse (optimize != .debug);
 
+    // Inputs per parser property test (src/fuzz_tests.zig). The default keeps
+    // `zig build test` fast; CI runs a longer sweep with -Dfuzz-iters=20000.
+    const fuzz_iters = b.option(usize, "fuzz-iters", "Inputs per parser property test (default: 400)") orelse 400;
+
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
+    options.addOption(usize, "fuzz_iters", fuzz_iters);
 
     // The web UI (`oi serve --web`): web/dist/index.html.gz once `bun run
     // build:web` has run, else a page that says how to build it, so a plain

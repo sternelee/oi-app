@@ -57,4 +57,5 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("wire/tests.zig");
     _ = @import("agent_tests.zig");
+    _ = @import("fuzz_tests.zig");
 }
