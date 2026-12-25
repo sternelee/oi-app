@@ -590,3 +590,49 @@ test "a delivered steer is announced to clients" {
     }
     try testing.expect(found_id);
 }
+
+test "a tool call records that it started before its result" {
+    var t: TestKernel = undefined;
+    try t.init(
+        \\{"text":"working","tool":"bash","input":{"command":"echo hi"}}
+        \\{"text":"done"}
+    , .{ .mode = .yolo });
+    defer t.deinit();
+    const k = t.k;
+    const sid = try k.newSession(t.a());
+    const res = agent.prompt(k, t.a(), sid, "go");
+    try testing.expectEqualStrings("end_turn", res.stop_reason);
+
+    const all = try k.store.allEvents(t.a(), sid);
+    var start_idx: ?usize = null;
+    var result_idx: ?usize = null;
+    for (all, 0..) |ev, i| {
+        if (std.mem.eql(u8, ev.kind, "tool_start")) start_idx = i;
+        if (std.mem.eql(u8, ev.kind, "tool_result")) result_idx = i;
+    }
+    try testing.expect(start_idx != null);
+    try testing.expect(result_idx != null);
+    // the marker is written before the result, so a crash between them is
+    // exactly the "started, outcome unknown" case
+    try testing.expect(start_idx.? < result_idx.?);
+    // bash can have side effects, so it is marked as such
+    const v = try json.parse(t.a(), all[start_idx.?].payload);
+    try testing.expect(json.boolean(v, "effect"));
+    try testing.expectEqualStrings("bash", json.str(v, "name"));
+}
+
+test "a read-only call is marked as safe to repeat" {
+    var t: TestKernel = undefined;
+    try t.init(
+        \\{"text":"reading","tool":"read","input":{"path":"x.txt"}}
+        \\{"text":"done"}
+    , .{ .mode = .yolo });
+    defer t.deinit();
+    const k = t.k;
+    const sid = try k.newSession(t.a());
+    _ = agent.prompt(k, t.a(), sid, "go");
+    const starts = try t.payloads(sid, "tool_start");
+    try testing.expectEqual(@as(usize, 1), starts.len);
+    const v = try json.parse(t.a(), starts[0]);
+    try testing.expect(!json.boolean(v, "effect"));
+}

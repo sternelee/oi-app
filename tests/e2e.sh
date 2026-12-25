@@ -654,7 +654,7 @@ sleep 0.3
 check "two SSE subscribers saw the same stream" 'grep -q "event: tool_result" "$T/sse1" && grep -q "event: tool_result" "$T/sse2" && grep -q "event: turn_end" "$T/sse1"'
 check "prompt with an unknown model is a 400" '[ "$(curl -s -o /dev/null -w %{http_code} -H "$A" -X POST -d "{\"text\":\"x\",\"model\":\"nope/x\"}" $B/session/$sid/prompt)" = 400 ]'
 check "OpenAPI 3.1 document" 'curl -s -H "$A" $B/openapi.json | python3 -c "import json,sys; assert json.load(sys.stdin)[\"openapi\"]==\"3.1.0\""'
-check "session path over HTTP" 'curl -s -H "$A" $B/session/$sid | python3 -c "import json,sys; assert [e[\"kind\"] for e in json.load(sys.stdin)[\"path\"]]==[\"user\",\"assistant\",\"tool_result\",\"assistant\"]"'
+check "session path over HTTP" 'curl -s -H "$A" $B/session/$sid | python3 -c "import json,sys; assert [e[\"kind\"] for e in json.load(sys.stdin)[\"path\"]]==[\"user\",\"assistant\",\"tool_start\",\"tool_result\",\"assistant\"]"'
 check "serve.json is 0600" '[ "$(stat -c %a "$XDG_DATA_HOME/oi/serve.json")" = 600 ]'
 check "web UI served without a token, inflated for plain clients" 'curl -s $B/ | grep -qi "<html" && curl -s $B/s/$sid | grep -qi "<html"'
 check "web UI never framed, gzipped for browsers" 'h=$(curl -s -D - -o /dev/null -H "Accept-Encoding: gzip" $B/); grep -qi "x-frame-options: DENY" <<<"$h" && grep -qi "frame-ancestors" <<<"$h"'
@@ -1288,6 +1288,30 @@ check "--no-files moves only the conversation" '[ ! -e "$W/new.txt" ] && [ "$RHE
 (cd "$W" && "$OI" checkpoint export "$RSID" "$T/cp-rewind.json" >/dev/null 2>&1)
 out=$(cd "$W" && OI_DB="$T/oi-import.db" "$OI" checkpoint import "$T/cp-rewind.json" 2>&1 && OI_DB="$T/oi-import.db" "$OI" rewind "$UEV" --force 2>&1)
 check "checkpoints carry file snapshots: rewind works after import" 'grep -q "\"blobs\":{" "$T/cp-rewind.json" && [ "$(cat "$W/keep.txt")" = v1 ]' "$out"
+
+section "Harness · an interrupted tool call says what it knows"
+W="$T/wi"; mkdir -p "$W"
+mock it1 <<'EOF'
+{"text":"running","tool":"bash","input":{"command":"echo one"}}
+{"text":"done"}
+EOF
+SCRIPT=it1; out=$(run "$W" --yolo -p "interrupt me" 2>&1)
+ISID=$(sqlite3 "$OI_DB" "select session_id from events where kind='user' and CAST(payload AS TEXT) like '%interrupt me%' limit 1")
+ITSTART=$(sqlite3 "$OI_DB" "select id from events where session_id='$ISID' and kind='tool_start' order by id limit 1")
+IASSIST=$(sqlite3 "$OI_DB" "select id from events where session_id='$ISID' and kind='assistant' order by id limit 1")
+check "a dispatched call leaves a tool_start row before its result" '[ -n "$ITSTART" ] && [ "$(sqlite3 "$OI_DB" "select count(*) from events where session_id='"'"'$ISID'"'"' and kind='"'"'tool_start'"'"' and id < (select id from events where session_id='"'"'$ISID'"'"' and kind='"'"'tool_result'"'"' limit 1)")" = 1 ]'
+# The process died right after the call was dispatched: the head is the
+# tool_start row, so the path has a tool_use and no result for it.
+sqlite3 "$OI_DB" "update sessions set head='$ITSTART' where id='$ISID'"
+mock it2 <<'EOF'
+{"text":"resumed"}
+EOF
+SCRIPT=it2; out=$(run "$W" --yolo -c -p "continue" 2>&1)
+check "a call that started is reported as possibly partly run" 'grep -q "may have partly run" "$T/it2.rec"' "$out"
+# A call that never reached the dispatcher is a different case.
+sqlite3 "$OI_DB" "update sessions set head='$IASSIST' where id='$ISID'"
+SCRIPT=it2; out=$(run "$W" --yolo -c -p "continue again" 2>&1)
+check "a call that never started is reported as safe to run again" 'grep -q "did not run" "$T/it2.rec"' "$out"
 
 section "Harness · permission rules"
 W="$T/wp"; mkdir -p "$W/.oi"; echo s > "$W/secret.txt"

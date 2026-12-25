@@ -330,11 +330,21 @@ pub fn toolUses(a: Allocator, content: json.Value) Allocator.Error![]json.Value 
 
 // ---- context reconstruction -------------------------------------------------------
 
+const Started = struct {
+    id: []const u8,
+    /// False only for tools that just read (the class the gate calls `read`).
+    effect: bool = true,
+};
+
 const MsgBuilder = struct {
     a: Allocator,
     msgs: json.Value,
     /// tool_use ids still waiting for a result
     pending: std.ArrayList([]const u8) = .empty,
+    /// Calls the loop handed to the dispatcher (`tool_start` events) and
+    /// whether they can have side effects. A pending id with no entry here
+    /// never started.
+    started: std.ArrayList(Started) = .empty,
     /// tools activated by tool_search, not yet announced
     additions: std.ArrayList([]const u8) = .empty,
     /// tools announced so far (each is announced once)
@@ -394,13 +404,28 @@ const MsgBuilder = struct {
 
     /// A tool_use without a recorded result (process killed mid-tool, or a
     /// rewind onto an assistant event) gets a synthetic error result so the
-    /// history stays valid.
+    /// history stays valid. It says what is actually known: a call that
+    /// never started is safe to repeat, one that started may have partly
+    /// run, and only reads are safe to repeat either way.
     fn flushPending(b: *MsgBuilder) Allocator.Error!void {
         if (b.pending.items.len == 0) return;
         var blocks = json.emptyArray(b.a);
-        for (b.pending.items) |id| try json.push(&blocks, try resultBlock(b.a, id, "no result was recorded for this call (interrupted)", true));
+        for (b.pending.items) |id| try json.push(&blocks, try resultBlock(b.a, id, pendingText(b.started.items, id), true));
         b.pending.clearRetainingCapacity();
         try b.push("user", blocks);
+    }
+
+    fn startedOf(items: []const Started, id: []const u8) ?Started {
+        for (items) |st| if (std.mem.eql(u8, st.id, id)) return st;
+        return null;
+    }
+
+    fn pendingText(started: []const Started, id: []const u8) []const u8 {
+        const st = startedOf(started, id) orelse
+            return "no result was recorded for this call: it did not run (the session was interrupted or rewound before it started), so it is safe to run it again.";
+        if (st.effect)
+            return "no result was recorded for this call: it started and the process was interrupted, so it may have partly run. Check the current state before running it again.";
+        return "no result was recorded for this call: it started and the process was interrupted. It only reads, so running it again is safe.";
     }
 
     fn appendEvents(b: *MsgBuilder, events: []const Event) Allocator.Error!void {
@@ -440,6 +465,12 @@ const MsgBuilder = struct {
             } else if (eql(u8, ev.kind, "tools_activated")) {
                 const v = json.parseBorrowedOrNull(b.a, ev.payload) orelse continue;
                 for (json.arr(v, "names")) |n| if (json.asStr(n)) |s| try b.additions.append(b.a, s);
+            } else if (eql(u8, ev.kind, "tool_start")) {
+                const v = json.parseBorrowedOrNull(b.a, ev.payload) orelse continue;
+                try b.started.append(b.a, .{
+                    .id = json.str(v, "tool_use_id"),
+                    .effect = json.boolOr(v, "effect", true),
+                });
             } else if (eql(u8, ev.kind, "tool_result")) {
                 const v = json.parseBorrowedOrNull(b.a, ev.payload) orelse continue;
                 const id = json.str(v, "tool_use_id");
@@ -813,6 +844,35 @@ test buildMessages {
     const results = json.arr(items[2], "content");
     try std.testing.expectEqual(@as(usize, 2), results.len);
     try std.testing.expect(json.boolean(results[1], "is_error"));
+}
+
+test "an interrupted call says whether it may have partly run" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Three calls were issued and the process died before any result was
+    // recorded: one never reached the dispatcher, one only reads, one writes.
+    const path = [_]Event{
+        .{ .id = "e1", .session_id = "s", .kind = "user", .payload = "{\"text\":\"go\"}" },
+        .{ .id = "e2", .session_id = "s", .kind = "assistant", .payload = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{}},{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"read\",\"input\":{}},{\"type\":\"tool_use\",\"id\":\"t3\",\"name\":\"write\",\"input\":{}}],\"src\":\"x|y/z\"}" },
+        .{ .id = "e3", .session_id = "s", .kind = "tool_start", .payload = "{\"tool_use_id\":\"t1\",\"name\":\"bash\",\"effect\":true}" },
+        .{ .id = "e4", .session_id = "s", .kind = "tool_start", .payload = "{\"tool_use_id\":\"t2\",\"name\":\"read\",\"effect\":false}" },
+    };
+    const msgs = try buildMessages(a, &path);
+    const items = json.items(msgs);
+    const results = json.arr(items[items.len - 1], "content");
+    try std.testing.expectEqual(@as(usize, 3), results.len);
+
+    const t1 = json.str(results[0], "content");
+    const t2 = json.str(results[1], "content");
+    const t3 = json.str(results[2], "content");
+    // t1 started and can have side effects: it may have partly run
+    try std.testing.expect(std.mem.find(u8, t1, "may have partly run") != null);
+    // t2 started but only reads: safe to repeat
+    try std.testing.expect(std.mem.find(u8, t2, "only reads") != null);
+    // t3 never started: safe to repeat
+    try std.testing.expect(std.mem.find(u8, t3, "did not run") != null);
+    for (results) |r| try std.testing.expect(json.boolean(r, "is_error"));
 }
 
 test compactEffort {

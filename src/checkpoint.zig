@@ -210,6 +210,7 @@ pub fn eventSummary(a: Allocator, ev: Event, max: usize) []const u8 {
         }
         return util.firstLine(b.items, max);
     }
+    if (eql(u8, k, "tool_start")) return std.fmt.allocPrint(a, "{s} started", .{json.str(v, "name")}) catch "";
     if (eql(u8, k, "tool_result")) {
         return std.fmt.allocPrint(a, "{s}{s} → {s}", .{
             json.str(v, "name"), if (json.boolean(v, "is_error")) " (error)" else "", util.firstLine(gate.stripTaint(json.str(v, "content")), max -| 20),

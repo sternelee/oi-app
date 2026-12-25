@@ -410,6 +410,19 @@ fn proceed(k: *Kernel, p: *Pending, allow: bool, reason: []const u8) void {
     }
     p.ran = true;
 
+    // The call is starting. A process killed before the result is recorded
+    // leaves no other trace of how far it got, so a resumed session could
+    // not tell a call that never ran from one that may have partly run.
+    // Only loop calls: their ids are the tool_use ids the history is keyed
+    // by (inner calls are recorded as `inner_tool_call` when they finish).
+    if (dc.origin == .loop and s.sid.len > 0) {
+        var ev: std.ArrayList(u8) = .empty;
+        ev.print(sa, "{{\"tool_use_id\":{f},\"name\":{f},\"effect\":{}}}", .{
+            json.fmtString(dc.call_id), json.fmtString(tool.name), tool.class != .read,
+        }) catch {};
+        _ = k.store.append(sa, s.sid, "tool_start", ev.items, .{}) catch {};
+    }
+
     switch (tool.kind) {
         .core => startCore(k, p, pc),
         .agent => subagent.start(k, dc, input, pc),
